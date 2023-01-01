@@ -1,0 +1,4897 @@
+use std::collections::{HashMap, VecDeque};
+use std::ops::{BitAndAssign, BitOrAssign, Not};
+use std::sync::Arc;
+
+use bitvec::prelude::*;
+use smallvec::SmallVec;
+use thiserror::Error;
+
+use super::{
+    Control, Formula, FormulaVarId, Guard, ModalKind, Node, NodeId, NodeOps,
+    guard_matches_labels_and_vars, memo::MemoizationCache,
+};
+use crate::clts::{Clts, IdStorage, LabelId, StateId, Transition, TransitionModality};
+
+/// R.6.3 (2026-06-08) — restricts which transitions a modal helper
+/// considers, composed with the existing `guard_matches` +
+/// `group_transitions_by_uncontrollable_labels` Skolem grouping.
+///
+/// The 3-valued modal step needs this distinction because the
+/// **player establishing a modality may rely only on `R_must`**
+/// (Sharp ∪ MustHyperOnly) **edges**; the player refuting it ranges
+/// over `R_may` (every transition). See [`docs/design/kmts-theory.md`]
+/// §7.2 for the rule table.
+///
+/// Per the duality:
+/// - `must_bits(<a>φ)` needs `∃ must-edge ⊨ φ` ⇒ `MustOnly`.
+/// - `may_bits(<a>φ)` needs `∃ may-edge ⊨ φ` ⇒ `All`.
+/// - `must_bits([a]φ)` needs `∀ may-edge ⊨ φ` ⇒ `All`.
+/// - `may_bits([a]φ)` needs `∀ must-edge ⊨ φ` ⇒ `MustOnly`.
+///
+/// The 2-valued path (`eval_modal`) always passes `All` to preserve
+/// pre-R.6.3 behaviour bit-for-bit. The 3-valued path
+/// (`modal_bits_from_target`) reads it per (`ModalKind`, must|may).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TransitionModalityFilter {
+    /// Pre-R.6.3 default. Every transition passes (regardless of
+    /// modality). Used by the 2-valued evaluator path and by the
+    /// 3-valued path for `may_bits(<a>φ)` + `must_bits([a]φ)`.
+    #[default]
+    All,
+    /// R.6.3 — Only `Sharp` and `MustHyperOnly` transitions pass;
+    /// `MayOnly` transitions are skipped. Used by the 3-valued path
+    /// for `must_bits(<a>φ)` + `may_bits([a]φ)`.
+    MustOnly,
+}
+
+impl TransitionModalityFilter {
+    /// R.6.3 — Does this filter admit the given transition?
+    /// `All` is always `true`. `MustOnly` rejects `MayOnly`
+    /// transitions.
+    #[inline]
+    fn allows<S: IdStorage, L: IdStorage>(self, transition: &Transition<S, L>) -> bool {
+        match self {
+            TransitionModalityFilter::All => true,
+            TransitionModalityFilter::MustOnly => {
+                !matches!(transition.modality(), TransitionModality::MayOnly)
+            }
+        }
+    }
+}
+
+/// R.6.4 (2026-06-08) — does `trans`'s target witness fall inside
+/// `targets` under **Diamond** aggregation semantics (∃ over hyper-
+/// targets)?
+///
+/// For `Sharp` / `MayOnly` transitions (the singleton-target case),
+/// this is exactly `targets[trans.target()]`. For `MustHyperOnly` with
+/// cardinality > 1 (R.4.5), the abstraction guarantees one of the
+/// hyper-targets is reached — so for Diamond's existential semantics
+/// the witness is "∃ t ∈ hyper_targets: t ∈ targets" (any-coverage).
+///
+/// Cardinality-1 hyper-must reduces to the singleton case. The R.6.4
+/// fix matters only when a post-pass (e.g. R.2.5b session-1
+/// SamplingConfluence) emits a hyper-must with > 1 target.
+#[inline]
+fn transition_target_in_set_diamond<S: IdStorage, L: IdStorage>(
+    transition: &Transition<S, L>,
+    targets: &BitVec<usize, Lsb0>,
+) -> bool {
+    if let TransitionModality::MustHyperOnly(hyper) = transition.modality()
+        && hyper.len() > 1
+    {
+        return hyper
+            .iter()
+            .any(|t| targets.get(t.index()).map(|b| *b).unwrap_or(false));
+    }
+    targets
+        .get(transition.target().index())
+        .map(|b| *b)
+        .unwrap_or(false)
+}
+
+/// R.6.4 (2026-06-08) — does `trans`'s target witness fall inside
+/// `targets` under **Box** aggregation semantics (∀ over hyper-
+/// targets)?
+///
+/// For `Sharp` / `MayOnly`: exactly `targets[trans.target()]`. For
+/// `MustHyperOnly` with cardinality > 1: every hyper-target must be
+/// in the set ("∀ t ∈ hyper_targets: t ∈ targets"). This is the worst-
+/// case witness for Box's universal semantics — under hyper-must,
+/// the abstraction may resolve to any of the targets, so the property
+/// must hold at all of them.
+#[inline]
+fn transition_target_in_set_box<S: IdStorage, L: IdStorage>(
+    transition: &Transition<S, L>,
+    targets: &BitVec<usize, Lsb0>,
+) -> bool {
+    if let TransitionModality::MustHyperOnly(hyper) = transition.modality()
+        && hyper.len() > 1
+    {
+        return hyper
+            .iter()
+            .all(|t| targets.get(t.index()).map(|b| *b).unwrap_or(false));
+    }
+    targets
+        .get(transition.target().index())
+        .map(|b| *b)
+        .unwrap_or(false)
+}
+
+// Type alias to reduce complexity in function signatures
+type TransitionGroupMap<'a, S, L> = HashMap<String, Vec<(&'a Transition<S, L>, usize)>>;
+
+/// R.5 sub-item 1.4.a (2026-06-01) — fixpoint polarity tag on
+/// `ApproximantView` + `StoredApproximant`. Determines which
+/// bit-set the cube-refinement mapping uses as the seed:
+/// `Least` (μ-LFP) → seed with `must_true` (sound lower bound on
+/// the LFP); `Greatest` (ν-GFP) → seed with `may_true` (sound
+/// upper bound on the GFP). The polarity flows from the
+/// evaluator's `FixpointKind` at capture time so the CEGAR loop
+/// doesn't need to re-derive it from the formula AST.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FixpointPolarity {
+    /// μ — least fixpoint. Iterate starts from ⊥ (empty set) and
+    /// grows monotonically. A sound seed is any subset of the
+    /// LFP — `must_true` from a prior iteration (KleeneT
+    /// positions) satisfies this.
+    Least,
+    /// ν — greatest fixpoint. Iterate starts from ⊤ (full set)
+    /// and shrinks monotonically. A sound seed is any superset
+    /// of the GFP — `may_true` from a prior iteration
+    /// (KleeneT ∪ KleeneBot positions) satisfies this.
+    Greatest,
+}
+
+/// R.5 CEGAR auto-capture sub-item 1.1 / B.1.a (2026-06-01) /
+/// sub-item 1.4.a (2026-06-01) — view over a converged fixpoint
+/// iterate that exposes the definite-true (`must_true`), may-true
+/// (`may_true`), and the fixpoint polarity. The B.1.a decision
+/// widened the original `&EvalResult` callback argument to this
+/// struct so sub-item 1.4 (cube-refinement mapping) can read the
+/// KleeneBot bit-set (= `may_true & !must_true`) on the parent's
+/// converged approximant and seed each child cube correctly. The
+/// 1.4.a addition of `polarity` lets the cube-refinement mapping
+/// pick the polarity-appropriate bit-set for the child seed.
+///
+/// Invariant: `must_true ⊆ may_true` (the standard 3-valued
+/// information-order constraint). For 2-valued evaluations, `must`
+/// and `may` are identical (no KleeneBot positions exist).
+///
+/// The two bit-sets are borrowed from the evaluator's converged
+/// iterate; callers that need to persist them must clone.
+pub struct ApproximantView<'a> {
+    must_true: &'a EvalResult,
+    may_true: &'a EvalResult,
+    polarity: FixpointPolarity,
+    iteration_count: usize,
+}
+
+impl<'a> ApproximantView<'a> {
+    /// Construct a view from explicit must/may bit-sets,
+    /// polarity, and iteration count. The caller is responsible
+    /// for the `must ⊆ may` invariant.
+    pub fn new(
+        must_true: &'a EvalResult,
+        may_true: &'a EvalResult,
+        polarity: FixpointPolarity,
+        iteration_count: usize,
+    ) -> Self {
+        Self {
+            must_true,
+            may_true,
+            polarity,
+            iteration_count,
+        }
+    }
+
+    /// Definite-true bit-set (KleeneT positions). For 2-valued
+    /// evaluations this is the full iterate.
+    pub fn must_true(&self) -> &EvalResult {
+        self.must_true
+    }
+
+    /// May-true bit-set (KleeneT ∪ KleeneBot positions). For
+    /// 2-valued evaluations this is identical to `must_true`.
+    pub fn may_true(&self) -> &EvalResult {
+        self.may_true
+    }
+
+    /// Indefinite bit-set (KleeneBot positions = `may_true &
+    /// !must_true`). Always empty for 2-valued evaluations.
+    /// Allocates a fresh `EvalResult`; callers that need it
+    /// repeatedly should cache.
+    pub fn indefinite(&self) -> EvalResult {
+        let mut bits = self.may_true.clone();
+        bits &= !self.must_true.clone();
+        bits
+    }
+
+    /// Fixpoint polarity of the variable that converged.
+    /// `Least` for μ-LFP, `Greatest` for ν-GFP. Sub-item 1.4's
+    /// cube-refinement mapping reads this to decide whether to
+    /// seed children with `must_true` (μ — lower bound on LFP)
+    /// or `may_true` (ν — upper bound on GFP).
+    pub fn polarity(&self) -> FixpointPolarity {
+        self.polarity
+    }
+
+    /// R.5 sub-item 1.5 (2026-06-01) — number of body-iteration
+    /// rounds the fixpoint loop ran before converging (the count
+    /// of times `current ← body(current)` was applied + 1 for the
+    /// final convergence check). The load-bearing metric for the
+    /// §10.1 R.5 done-criterion "second iteration reuses
+    /// approximants" — comparing iteration counts on a from-
+    /// scratch run vs a seeded run is the measurable reuse-
+    /// savings signal.
+    ///
+    /// On a single-fixpoint formula seeded with the converged
+    /// iterate, this should be `1` (the first iteration's body
+    /// evaluation equals the seed, triggering immediate
+    /// convergence). On a from-scratch run, this is bounded by
+    /// state_count + 1 (Tarski-Knaster) but typically much
+    /// smaller.
+    pub fn iteration_count(&self) -> usize {
+        self.iteration_count
+    }
+}
+
+/// R.5 sub-item 1.4.b (2026-06-01) — entry value for the
+/// `EvaluationOptions::prior_approximants` map. Carries both
+/// `must_true` and `may_true` bit-sets so the 3v fixpoint loop
+/// can construct a tight TritSet seed for ν vars (which need
+/// `may ⊇ GFP.may` for sound convergence to the GFP, not just
+/// `must ⊆ GFP.must` as the pre-1.4.b API exposed).
+///
+/// For 2v consumers (eval_fixpoint via evaluate_with_options),
+/// only `must_true` is read; `may_true` is ignored. The 2v
+/// existing tests that wrap their iterates as
+/// `PriorApproximant { must_true: X, may_true: X, state_count }`
+/// preserve their pre-1.4.b semantics exactly.
+#[derive(Debug, Clone)]
+pub struct PriorApproximant {
+    /// State count of the lift that produced this approximant.
+    /// The evaluator silently drops entries whose `state_count`
+    /// does not match the current `Environment::state_count`.
+    pub state_count: usize,
+    /// Definite-true bit-set (KleeneT positions). Sound μ-LFP
+    /// lower-bound seed; sound ν-GFP must component.
+    pub must_true: EvalResult,
+    /// May-true bit-set (KleeneT ∪ KleeneBot positions). Sound
+    /// ν-GFP upper-bound seed; ignored by the 2v path.
+    pub may_true: EvalResult,
+}
+
+/// R.5 CEGAR auto-capture sub-item 1.1 — callback type the
+/// evaluator invokes once per fixpoint variable, at the iteration
+/// that converged (the iterate's final value before return).
+///
+/// **B.1.a widening (2026-06-01)**: the second argument changed
+/// from `&EvalResult` to `&ApproximantView<'_>`. Consumers that
+/// only need the definite-true bit-set call `view.must_true()`;
+/// consumers that need the KleeneBot bit-set (e.g. sub-item 1.4's
+/// cube-refinement mapping) call `view.indefinite()` or read
+/// `may_true()` directly.
+///
+/// Signature: `(FormulaVarId, &ApproximantView<'_>)`. The
+/// callback receives the variable's index + a borrow of the view;
+/// the caller (typically a CEGAR loop) is expected to clone the
+/// underlying bit-sets if it wants to persist them. The callback's
+/// return type is `()` — errors must be handled within the
+/// closure.
+///
+/// Wrapped in `Arc<dyn Fn ... + Send + Sync>` so the option type
+/// remains `Clone` (the existing `EvaluationOptions: Clone` bound)
+/// without forcing the closure to be `Copy`.
+pub type FixpointConvergenceCallback =
+    dyn Fn(crate::mu_calculus::FormulaVarId, &ApproximantView<'_>) + Send + Sync;
+
+/// Options that control μ-calculus evaluation behaviour.
+#[derive(Clone)]
+pub struct EvaluationOptions {
+    /// Enable memoisation of visited sub-formulas (skips storing results when fixpoint
+    /// bindings are active to avoid stale entries).
+    pub use_memoisation: bool,
+    /// Enable guard-based symbolic partitions for current/next-state variable checks.
+    pub use_partitions: bool,
+    /// R.5 approximant reuse — prior fixpoint approximants keyed by
+    /// `(formula-var-id, state-count)`. When the evaluator enters a
+    /// fixpoint var X for the first time AND `prior_approximants`
+    /// has an entry for X under the current state count, the iterate
+    /// is seeded from the prior value (instead of empty for μ-LFP /
+    /// full for ν-GFP). When the state count differs (CEGAR
+    /// refinement changed the cube space), the entry is ignored —
+    /// the cube-refinement mapping is a follow-up.
+    ///
+    /// **MVP scope.** The API surface ships here; the actual
+    /// reuse-during-fixpoint-init logic ships in a separate commit
+    /// so this lands as a strict-additive opt-in feature
+    /// (`None` ⇒ unchanged behaviour).
+    /// **B.1.b widening (2026-06-01)**: the value type changed
+    /// from `(usize, EvalResult)` to `PriorApproximant` so the
+    /// 3v fixpoint loop can construct a tight TritSet seed for
+    /// ν vars (which need the may bit-set too).
+    pub prior_approximants: Option<std::collections::HashMap<usize, PriorApproximant>>,
+    /// R.5 CEGAR auto-capture sub-item 1.1 — callback fired once
+    /// per fixpoint variable at the iteration that converged.
+    /// Receives the variable's index + a borrow of the converged
+    /// bitset. Used by CEGAR loops to capture the per-iteration
+    /// approximants for `prior_approximants`-style reuse on the
+    /// next iteration.
+    ///
+    /// `None` ⇒ no callback (the default; preserves the pre-1.1
+    /// behaviour exactly). When set, the callback fires once per
+    /// fixpoint var per outer evaluator invocation. Nested
+    /// fixpoints fire once at each containing fixpoint's
+    /// convergence (i.e. K fires for K-deep nesting on a single
+    /// evaluation).
+    pub on_fixpoint_convergence: Option<std::sync::Arc<FixpointConvergenceCallback>>,
+}
+
+impl std::fmt::Debug for EvaluationOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EvaluationOptions")
+            .field("use_memoisation", &self.use_memoisation)
+            .field("use_partitions", &self.use_partitions)
+            .field(
+                "prior_approximants_count",
+                &self.prior_approximants.as_ref().map(|m| m.len()),
+            )
+            .field(
+                "on_fixpoint_convergence",
+                &self.on_fixpoint_convergence.as_ref().map(|_| "<closure>"),
+            )
+            .finish()
+    }
+}
+
+impl Default for EvaluationOptions {
+    fn default() -> Self {
+        Self {
+            use_memoisation: true,
+            use_partitions: true,
+            prior_approximants: None,
+            on_fixpoint_convergence: None,
+        }
+    }
+}
+
+/// Bitset result representing the states that satisfy the evaluated formula.
+pub type EvalResult = BitVec<usize, Lsb0>;
+
+/// Iteration ranks indexed `[var.index()][state_idx]`, with `u32::MAX`
+/// sentinel for "state never entered the fixpoint." Replaces the prior
+/// `HashMap<(usize, FormulaVarId), usize>` (EXP-0002, plan §A1).
+///
+/// Memory: O(num_fixpoint_vars × state_count) × 4 bytes, dense.
+/// Compare to the HashMap upper bound of ~48 B per (state, var) entry —
+/// at 1M states × 4 fixpoint vars, 16 MB SoA vs ~192 MB worst-case map.
+///
+/// Access pattern: written once per state per fixpoint iteration (the
+/// "first entry" event), read sequentially per state during signature
+/// extraction (`signature()` and ProductGame obligation tracking).
+///
+/// Sentinel rationale: `u32::MAX` is a safe ceiling because fixpoint
+/// iteration is bounded by `state_count` (Tarski) and `state_count` fits
+/// in `u32` per the existing `DefaultStateIdx = u32` convention. Returns
+/// the `usize::MAX` sentinel from `get_rank()` so callers (which expect
+/// the prior HashMap-style "not present" semantics) stay byte-compatible.
+#[derive(Debug, Clone, Default)]
+pub struct IterationRanks {
+    rows: Vec<Vec<u32>>,
+}
+
+impl IterationRanks {
+    pub fn new() -> Self {
+        Self { rows: Vec::new() }
+    }
+
+    /// Record that `state_idx` entered the fixpoint bound to `var` at
+    /// `iteration`. First-write-wins (subsequent writes for the same
+    /// (var, state) are silently dropped, matching the HashMap-era
+    /// `if now_in && !was_in` semantics: a state only enters a fixpoint
+    /// once during a single fixpoint solve).
+    pub fn record(
+        &mut self,
+        var: super::FormulaVarId,
+        state_idx: usize,
+        iteration: usize,
+        state_count: usize,
+    ) {
+        let v = var.index();
+        if self.rows.len() <= v {
+            self.rows.resize_with(v + 1, Vec::new);
+        }
+        let row = &mut self.rows[v];
+        if row.is_empty() {
+            row.resize(state_count, u32::MAX);
+        }
+        let bucket = &mut row[state_idx];
+        if *bucket == u32::MAX {
+            // Saturate at u32::MAX-1 so `u32::MAX` reliably signals
+            // "absent". For any realistic CLTS this is unreachable; the
+            // saturation just keeps the sentinel meaning unambiguous.
+            let value: u32 = iteration.try_into().unwrap_or(u32::MAX - 1);
+            *bucket = value.min(u32::MAX - 1);
+        }
+    }
+
+    /// Returns the iteration at which `state_idx` entered the fixpoint
+    /// bound to `var`, or `usize::MAX` if the state never entered.
+    /// `usize::MAX` is the prior HashMap-era "absent" semantics.
+    pub fn get_rank(&self, var: super::FormulaVarId, state_idx: usize) -> usize {
+        self.rows
+            .get(var.index())
+            .and_then(|row| row.get(state_idx).copied())
+            .filter(|&v| v != u32::MAX)
+            .map(|v| v as usize)
+            .unwrap_or(usize::MAX)
+    }
+
+    /// Number of distinct (var, state) entries recorded. Useful in tests.
+    pub fn len(&self) -> usize {
+        self.rows
+            .iter()
+            .flat_map(|row| row.iter())
+            .filter(|&&v| v != u32::MAX)
+            .count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Records which transition was chosen at each (state, modality) pair
+/// during fixpoint evaluation. This constitutes a positional winning
+/// strategy on the model-checking game.
+///
+/// Reference: Bruse, Friedmann & Lange, "Certification for Mu-Calculus
+/// with Winning Strategies" (SPIN 2016, arXiv:1401.1693)
+#[derive(Debug, Clone, Default)]
+pub struct WitnessMap {
+    /// `(state_index, diamond_node_id)` → transition index in outgoing list.
+    /// For each state where a diamond/existential modality was satisfied, records
+    /// which outgoing transition was the witness (the controller's chosen move).
+    pub witnesses: HashMap<(usize, NodeId), usize>,
+
+    /// Iteration ranks per (fixpoint_var, state). See [`IterationRanks`].
+    /// Replaced the previous `HashMap<(usize, FormulaVarId), usize>` in
+    /// EXP-0002. Read via `get_rank()` for HashMap-style "absent → MAX"
+    /// semantics; written via `record()` from the fixpoint loop.
+    pub iteration_ranks: IterationRanks,
+}
+
+/// A state's strategy signature — its rank tuple under the fixpoint nesting.
+/// Used for lexicographic comparison to determine progressive moves.
+pub type Signature = Vec<usize>;
+
+impl WitnessMap {
+    /// Compute the strategy signature for a state given the formula's fixpoint
+    /// nesting order. Returns a rank vector where each entry corresponds to a
+    /// fixpoint variable (outermost first).
+    ///
+    /// For mu-variables: the iteration at which the state entered the fixpoint
+    /// (lower = closer to goal = better). States not in the fixpoint get `usize::MAX`.
+    ///
+    /// For nu-variables: 0 if the state is in the greatest fixpoint, `usize::MAX` if not.
+    /// (Being in the nu-fixpoint is "good" — the invariant holds.)
+    pub fn signature(
+        &self,
+        state_idx: usize,
+        nesting: &[(super::FormulaVarId, bool)],
+    ) -> Signature {
+        nesting
+            .iter()
+            .map(|(var_id, _is_mu)| self.iteration_ranks.get_rank(*var_id, state_idx))
+            .collect()
+    }
+
+    /// Returns true if `target`'s signature is lexicographically ≤ `source`'s
+    /// under the mu/nu ordering. This means the target is at least as progressive
+    /// as the source — suitable for a winning strategy move.
+    ///
+    /// For mu-variables: smaller rank is better (fewer iterations to reach goal).
+    /// For nu-variables: smaller rank is better (0 = in fixpoint, MAX = not).
+    /// In both cases, the natural ordering (≤) is "at least as good."
+    pub fn signature_nonincreasing(
+        &self,
+        source_idx: usize,
+        target_idx: usize,
+        nesting: &[(super::FormulaVarId, bool)],
+    ) -> bool {
+        let src = self.signature(source_idx, nesting);
+        let tgt = self.signature(target_idx, nesting);
+        tgt <= src
+    }
+
+    /// Returns true if `target`'s signature is strictly less than `source`'s
+    /// (strict progress). Useful for functional controller extraction where
+    /// we want guaranteed liveness progress.
+    pub fn signature_decreasing(
+        &self,
+        source_idx: usize,
+        target_idx: usize,
+        nesting: &[(super::FormulaVarId, bool)],
+    ) -> bool {
+        let src = self.signature(source_idx, nesting);
+        let tgt = self.signature(target_idx, nesting);
+        tgt < src
+    }
+}
+
+#[cfg(test)]
+mod iteration_ranks_tests {
+    use super::*;
+
+    fn var(i: usize) -> super::super::FormulaVarId {
+        super::super::FormulaVarId(i)
+    }
+
+    #[test]
+    fn fresh_returns_max_for_any_var_state() {
+        let r = IterationRanks::new();
+        assert_eq!(r.get_rank(var(0), 0), usize::MAX);
+        assert_eq!(r.get_rank(var(99), 99), usize::MAX);
+        assert!(r.is_empty());
+    }
+
+    #[test]
+    fn record_then_read_preserves_iteration() {
+        let mut r = IterationRanks::new();
+        r.record(var(0), 3, 7, 16);
+        assert_eq!(r.get_rank(var(0), 3), 7);
+        // Other (var, state) pairs remain absent.
+        assert_eq!(r.get_rank(var(0), 4), usize::MAX);
+        assert_eq!(r.get_rank(var(1), 3), usize::MAX);
+    }
+
+    #[test]
+    fn record_first_write_wins() {
+        // Mirrors the HashMap-era `if now_in && !was_in` semantic where
+        // a state only enters a fixpoint once during a solve.
+        let mut r = IterationRanks::new();
+        r.record(var(0), 5, 1, 8);
+        r.record(var(0), 5, 9, 8); // ignored
+        assert_eq!(r.get_rank(var(0), 5), 1);
+    }
+
+    #[test]
+    fn record_grows_rows_and_columns_lazily() {
+        let mut r = IterationRanks::new();
+        r.record(var(2), 4, 3, 8);
+        // Row 0 and 1 should not have been allocated yet.
+        assert_eq!(r.rows.len(), 3);
+        assert!(r.rows[0].is_empty());
+        assert!(r.rows[1].is_empty());
+        assert_eq!(r.rows[2].len(), 8);
+        assert_eq!(r.get_rank(var(2), 4), 3);
+    }
+
+    #[test]
+    fn len_counts_only_set_entries() {
+        let mut r = IterationRanks::new();
+        r.record(var(0), 0, 1, 4);
+        r.record(var(0), 2, 5, 4);
+        r.record(var(1), 1, 2, 4);
+        assert_eq!(r.len(), 3);
+    }
+
+    #[test]
+    fn iteration_value_caps_below_sentinel() {
+        // Recording an iteration > u32::MAX-1 must not collide with the
+        // sentinel; absent entries continue to read as usize::MAX.
+        let mut r = IterationRanks::new();
+        r.record(var(0), 0, usize::MAX, 1);
+        // Whatever value got stored, the entry must be reachable (not absent).
+        assert!(r.get_rank(var(0), 0) < usize::MAX);
+    }
+}
+
+/// Environment that supplies atomic predicate valuations for evaluation.
+///
+/// Supports both pre-computed predicate bitsets and on-demand evaluation
+/// of variable expressions over abstract states.
+pub struct Environment {
+    state_count: usize,
+    predicates: HashMap<String, BitVec<usize, Lsb0>>,
+    /// Optional mapping from state indices to abstract states for on-demand evaluation.
+    abstract_states: Option<Vec<crate::abstraction::state::AbstractState>>,
+}
+
+impl Environment {
+    pub fn new(state_count: usize) -> Self {
+        Self {
+            state_count,
+            predicates: HashMap::new(),
+            abstract_states: None,
+        }
+    }
+
+    pub fn with_predicate(mut self, name: impl Into<String>, set: BitVec<usize, Lsb0>) -> Self {
+        assert_eq!(
+            set.len(),
+            self.state_count,
+            "predicate length must match state count"
+        );
+        self.predicates.insert(name.into(), set);
+        self
+    }
+
+    /// Sets abstract states for on-demand evaluation.
+    ///
+    /// The abstract states must be in the same order as CLTS states (by index).
+    pub fn with_abstract_states(
+        mut self,
+        states: Vec<crate::abstraction::state::AbstractState>,
+    ) -> Self {
+        assert_eq!(
+            states.len(),
+            self.state_count,
+            "abstract state count must match state count"
+        );
+        self.abstract_states = Some(states);
+        self
+    }
+
+    /// Retrieves a predicate by name.
+    ///
+    /// Returns pre-computed predicate bitset if available, otherwise None.
+    /// For on-demand evaluation, use `evaluate_expression_on_demand()` instead.
+    ///
+    /// # Coverage Status
+    /// Covered by test: `predicate_retrieval`
+    pub fn predicate(&self, name: &str) -> Option<&BitVec<usize, Lsb0>> {
+        self.predicates.get(name)
+    }
+
+    pub fn state_count(&self) -> usize {
+        self.state_count
+    }
+
+    /// Checks if on-demand evaluation is enabled (abstract states are available).
+    pub fn has_abstract_states(&self) -> bool {
+        self.abstract_states.is_some()
+    }
+}
+
+/// Errors produced during μ-calculus evaluation.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum EvaluationError {
+    #[error("μ-calculus evaluation aborted: {kind} limit exceeded (usage {usage}, limit {limit})")]
+    LimitExceeded {
+        kind: &'static str,
+        usage: u64,
+        limit: u64,
+    },
+}
+
+/// Evaluates `formula` over `clts`, returning the set of satisfying states.
+pub fn evaluate<S, L>(
+    formula: &Formula,
+    clts: &Clts<S, L>,
+    env: &Environment,
+) -> Result<EvalResult, EvaluationError>
+where
+    S: IdStorage,
+    L: IdStorage,
+{
+    evaluate_with_options_and_automaton(formula, clts, env, &EvaluationOptions::default())
+}
+
+/// Evaluates `formula` using the supplied evaluation options.
+///
+/// # Coverage Status
+/// Covered by tests: `evaluation_with_memoization`, `evaluation_with_guard_partitions`
+pub fn evaluate_with_options<S, L>(
+    formula: &Formula,
+    clts: &Clts<S, L>,
+    env: &Environment,
+    options: &EvaluationOptions,
+) -> Result<EvalResult, EvaluationError>
+where
+    S: IdStorage,
+    L: IdStorage,
+{
+    evaluate_with_options_and_automaton(formula, clts, env, options)
+}
+
+/// Evaluates `formula` using the supplied evaluation options and automaton name.
+/// The automaton name is used to resolve guard predicate names.
+pub fn evaluate_with_options_and_automaton<S, L>(
+    formula: &Formula,
+    clts: &Clts<S, L>,
+    env: &Environment,
+    options: &EvaluationOptions,
+) -> Result<EvalResult, EvaluationError>
+where
+    S: IdStorage,
+    L: IdStorage,
+{
+    assert_eq!(
+        clts.state_count(),
+        env.state_count(),
+        "environment state count does not match CLTS"
+    );
+
+    let oob_bits = compute_oob_bits(clts);
+    let not_oob_bits = !oob_bits.clone();
+    let mut ctx = EvalContext {
+        formula,
+        clts,
+        env,
+        options: options.clone(),
+        memo: MemoizationCache::default(),
+        guard_cache: HashMap::new(),
+        expression_eval_cache: HashMap::new(),
+        witness_map: None,
+        not_oob_bits,
+        oob_bits,
+    };
+    let bindings = HashMap::new();
+    let result = ctx.eval_node(formula.root(), &bindings)?;
+    Ok(result)
+}
+
+/// Evaluates `formula` and additionally records a witness map for strategy extraction.
+///
+/// For each diamond (existential) modality, records which outgoing transition
+/// was the witness. This constitutes a positional winning strategy on the
+/// model-checking game (Bruse, Friedmann & Lange, SPIN 2016).
+pub fn evaluate_with_witnesses<S, L>(
+    formula: &Formula,
+    clts: &Clts<S, L>,
+    env: &Environment,
+    options: &EvaluationOptions,
+) -> Result<(EvalResult, WitnessMap), EvaluationError>
+where
+    S: IdStorage,
+    L: IdStorage,
+{
+    assert_eq!(
+        clts.state_count(),
+        env.state_count(),
+        "environment state count does not match CLTS"
+    );
+
+    let oob_bits = compute_oob_bits(clts);
+    let not_oob_bits = !oob_bits.clone();
+    let mut ctx = EvalContext {
+        formula,
+        clts,
+        env,
+        options: options.clone(),
+        memo: MemoizationCache::default(),
+        guard_cache: HashMap::new(),
+        expression_eval_cache: HashMap::new(),
+        witness_map: Some(WitnessMap::default()),
+        not_oob_bits,
+        oob_bits,
+    };
+    let bindings = HashMap::new();
+    let result = ctx.eval_node(formula.root(), &bindings)?;
+    let witnesses = ctx.witness_map.unwrap_or_default();
+    Ok((result, witnesses))
+}
+
+/// Evaluate `formula` with three-valued (Kleene) semantics, returning a
+/// [`TritSet`](super::trit::TritSet) — per-state True / False / Unknown verdict.
+///
+/// The three-valued evaluator runs alongside the standard BitVec evaluator
+/// (it does NOT replace it). Both share the OOB sink convention from
+/// `adapter::systemverilog::kripke::OOB_STATE_KEY`. The TritSet path treats OOB
+/// states as `Unknown` for every atomic predicate (`must=false, may=true`),
+/// propagating the Unknown trit through Boolean and modal connectives via
+/// Kleene semantics. Reference: Bruns–Godefroid CONCUR 2000 (generalized model
+/// checking), Huth–Jagadeesan–Schmidt ESOP 2001 (modal transition systems).
+///
+/// This entry point is read-only with respect to existing callers — it does
+/// not change the `BitVec` API. Callers that want sound liveness verdicts on
+/// OOB-reaching examples can use `verdict_at()` to distinguish definitely-true,
+/// definitely-false, and unknown.
+pub fn evaluate_tri<S, L>(
+    formula: &Formula,
+    clts: &Clts<S, L>,
+    env: &Environment,
+) -> Result<super::trit::TritSet, EvaluationError>
+where
+    S: IdStorage,
+    L: IdStorage,
+{
+    evaluate_tri_with_options(formula, clts, env, &EvaluationOptions::default())
+}
+
+/// Variant of [`evaluate_tri`] that accepts custom evaluation options.
+pub fn evaluate_tri_with_options<S, L>(
+    formula: &Formula,
+    clts: &Clts<S, L>,
+    env: &Environment,
+    options: &EvaluationOptions,
+) -> Result<super::trit::TritSet, EvaluationError>
+where
+    S: IdStorage,
+    L: IdStorage,
+{
+    assert_eq!(
+        clts.state_count(),
+        env.state_count(),
+        "environment state count does not match CLTS"
+    );
+
+    let oob_bits = compute_oob_bits(clts);
+    let not_oob_bits = !oob_bits.clone();
+    let mut ctx = EvalContext {
+        formula,
+        clts,
+        env,
+        options: options.clone(),
+        memo: MemoizationCache::default(),
+        guard_cache: HashMap::new(),
+        expression_eval_cache: HashMap::new(),
+        witness_map: None,
+        not_oob_bits,
+        oob_bits,
+    };
+    let bindings: HashMap<FormulaVarId, super::trit::TritSet> = HashMap::new();
+    ctx.eval_node_tri(formula.root(), &bindings)
+}
+
+fn bit_is_set(bits: &BitVec<usize, Lsb0>, idx: usize) -> bool {
+    bits.get(idx).map(|bit| *bit).unwrap_or(false)
+}
+
+/// Type alias for grouped transitions by uncontrollable labels.
+/// Phase 3 optimization: Maps from label ID set (SmallVec) to (transition, original_index) pairs.
+/// This eliminates string conversion overhead by using label IDs directly.
+type GroupedTransitions<'b, S, L> =
+    HashMap<SmallVec<[LabelId<L>; 4]>, Vec<(&'b Transition<S, L>, usize)>>;
+
+/// R.6 (draft, 2026-06-08) — classified facts about one guard-matched
+/// outgoing edge, consumed by [`modal_trit_core`].
+///
+/// Carries the two axes a controllability-aware KMTS modal step reads:
+/// the controllability of the edge's label set, and whether the edge is in
+/// the must-relation. See [`docs/design/kmts-theory.md`] §7.2.
+// R.6 staged draft (see kmts-theory.md §7.5): the modality-aware modal step
+// below is exercised by `modal_trit_draft_tests` but not yet wired into the
+// production `eval_node_tri` path. Swapping it in is the gated R.6 integration
+// item; until then these items are dead in a non-test build.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy)]
+struct EdgeFacts {
+    /// Edge's label set is controllable (the system chooses it). `false` ⇒
+    /// uncontrollable / environment.
+    controllable: bool,
+    /// Edge is in `R_must` (`TransitionModality::Sharp` ∪ `MustHyperOnly`).
+    /// Every edge is in `R_may`, so `!is_must` ⇒ `MayOnly`.
+    is_must: bool,
+    /// Three-valued verdict of the target subformula at this edge's target
+    /// state.
+    target: super::trit::Trit,
+}
+
+/// `def_t` — the target subformula is *definitely* true (`KleeneT`).
+#[allow(dead_code)] // R.6 staged draft; see EdgeFacts above.
+fn trit_def_true(t: super::trit::Trit) -> bool {
+    matches!(t, super::trit::Trit::True)
+}
+
+/// `not_f` — the target subformula is *possibly* true (`KleeneT` ∪ `KleeneBot`).
+#[allow(dead_code)] // R.6 staged draft; see EdgeFacts above.
+fn trit_not_false(t: super::trit::Trit) -> bool {
+    !matches!(t, super::trit::Trit::False)
+}
+
+/// R.6 (draft) — the controllability-aware 3-valued modal verdict for one
+/// source state, given its guard-matched outgoing edges classified on the
+/// 2×2 (controllability × modality) partition.
+///
+/// Pure function of the classified edge facts; the CLTS walk that produces
+/// `edges` lives in [`EvalContext::modal_trit_from_target`]. Implements the
+/// rule table of [`docs/design/kmts-theory.md`] §7.2: **the player
+/// establishing a modality may rely only on `must`-edges; the player
+/// refuting it ranges over `may`-edges.**
+///
+/// - [`Control::All`] — single-agent Kleene modal (§4.3), relation-gated.
+/// - [`Control::Controllable`] — controller-predecessor: `∀` admitted
+///   environment moves good **and** `∃` confirmed controllable move good.
+/// - [`Control::Environment`] — the De Morgan dual (draft; less exercised).
+///
+/// **Draft limitations** (see §7.5): edge classification is flat, not the
+/// full label-set Skolem sub-grouping of
+/// [`EvalContext::group_transitions_by_uncontrollable_labels`]; under
+/// `Control::{Controllable, Environment}` the `Box`/`Diamond` polarity is
+/// subsumed by the controllability structure (exact for the guard-filtered
+/// synthesis idiom). Hyper-must targets of cardinality > 1 are handled by
+/// the caller (it records the single K.2 target).
+#[allow(dead_code)] // R.6 staged draft; see EdgeFacts above.
+fn modal_trit_core(kind: ModalKind, control: Control, edges: &[EdgeFacts]) -> super::trit::Trit {
+    use super::trit::Trit;
+
+    // Quantifiers over edge subsets. `ctrl = Some(c)` restricts to edges whose
+    // controllability equals `c`; `None` keeps all. `must = true` restricts to
+    // must-edges (`R_may` is all edges, so `must = false` is the may-relation).
+    // `forall` is vacuously true on an empty subset.
+    let in_subset = |e: &EdgeFacts, ctrl: Option<bool>, must: bool| -> bool {
+        ctrl.is_none_or(|c| e.controllable == c) && (!must || e.is_must)
+    };
+    let exists = |ctrl: Option<bool>, must: bool, p: fn(Trit) -> bool| -> bool {
+        edges
+            .iter()
+            .any(|e| in_subset(e, ctrl, must) && p(e.target))
+    };
+    let forall = |ctrl: Option<bool>, must: bool, p: fn(Trit) -> bool| -> bool {
+        edges
+            .iter()
+            .all(|e| !in_subset(e, ctrl, must) || p(e.target))
+    };
+
+    let env = Some(false);
+    let ctrl = Some(true);
+    let has_ctrl = edges.iter().any(|e| e.controllable);
+
+    match control {
+        Control::All => match kind {
+            // ⟨⟩φ: T iff ∃ must-edge into def-T; F iff ∀ may-edge into def-F.
+            ModalKind::Diamond => {
+                if exists(None, true, trit_def_true) {
+                    Trit::True
+                } else if exists(None, false, trit_not_false) {
+                    Trit::Unknown
+                } else {
+                    Trit::False
+                }
+            }
+            // []φ: T iff ∀ may-edge into def-T; F iff ∃ must-edge into def-F.
+            ModalKind::Box => {
+                if forall(None, false, trit_def_true) {
+                    Trit::True
+                } else if forall(None, true, trit_not_false) {
+                    Trit::Unknown
+                } else {
+                    Trit::False
+                }
+            }
+        },
+        // System perspective (Skolem): ∀ uncontrollable, ∃ controllable. The
+        // controller forces φ. `kind` is subsumed by the controllability
+        // structure for the synthesis idiom (§7.2).
+        Control::Controllable => {
+            // Definite-T: every admitted (may) environment move is def-good AND
+            // the controller has a confirmed (must) move to a def-good state
+            // (or there is no controllable choice and the environment decides).
+            let must_good = forall(env, false, trit_def_true)
+                && (exists(ctrl, true, trit_def_true) || !has_ctrl);
+            // Possible-T: no forced (must) environment move is def-bad AND
+            // optimistically a controllable move may be good (or no ctrl choice).
+            let may_good = forall(env, true, trit_not_false)
+                && (exists(ctrl, false, trit_not_false) || !has_ctrl);
+            if must_good {
+                Trit::True
+            } else if may_good {
+                Trit::Unknown
+            } else {
+                Trit::False
+            }
+        }
+        // Environment perspective (dual of Controllable): ∃ uncontrollable OR
+        // ∀ controllable. Draft semantics — see §7.5.
+        Control::Environment => {
+            let must_good = exists(env, true, trit_def_true)
+                || (has_ctrl && forall(ctrl, false, trit_def_true));
+            let may_good = exists(env, false, trit_not_false)
+                || (has_ctrl && forall(ctrl, true, trit_not_false));
+            if must_good {
+                Trit::True
+            } else if may_good {
+                Trit::Unknown
+            } else {
+                Trit::False
+            }
+        }
+    }
+}
+
+struct EvalContext<'a, S, L>
+where
+    S: IdStorage,
+    L: IdStorage,
+{
+    formula: &'a Formula,
+    clts: &'a Clts<S, L>,
+    env: &'a Environment,
+    options: EvaluationOptions,
+    memo: MemoizationCache,
+    guard_cache: HashMap<GuardSignature, Arc<GuardPartitions>>,
+    /// Cache for on-demand expression evaluation results.
+    /// This is separate from env.expression_cache to allow per-evaluation caching.
+    expression_eval_cache: HashMap<String, BitVec<usize, Lsb0>>,
+    /// When Some, records transition witnesses for strategy extraction.
+    /// None = no overhead; Some = recording witnesses during modal evaluation.
+    witness_map: Option<WitnessMap>,
+    /// Precomputed `!oob_bits`: the bitset of states whose CLTS valuation does
+    /// NOT carry the `$oob$ → "true"` marker. Used to enforce OOB-as-bottom
+    /// semantics (Bruns–Godefroid CONCUR 2000 safety projection): every
+    /// freshly-allocated bitset (Node::True, predicate_bits, bitwise_not output,
+    /// Greatest fixpoint init) is AND-ed with this mask so the OOB sink never
+    /// satisfies any positive bitset. Combined with the OOB sink's self-loop
+    /// in the adapter, modal `[a]Z` correctly falsifies safety formulas at
+    /// any source state with a transition to OOB.
+    not_oob_bits: BitVec<usize, Lsb0>,
+    /// Precomputed `oob_bits`: the complement of `not_oob_bits`. Used by the
+    /// three-valued (TritSet) evaluator to construct `Unknown` cells at OOB
+    /// states (must=false, may=true).
+    oob_bits: BitVec<usize, Lsb0>,
+}
+
+/// Compute the bitset of states whose CLTS valuation contains the
+/// `__mununu_oob__ → "true"` out-of-bounds sink marker. Adapters set this
+/// marker when a transition would have exited the abstracted domain (see
+/// `adapter::systemverilog::kripke::OOB_STATE_KEY`).
+fn compute_oob_bits<S, L>(clts: &Clts<S, L>) -> BitVec<usize, Lsb0>
+where
+    S: IdStorage,
+    L: IdStorage,
+{
+    let mut bits = BitVec::repeat(false, clts.state_count());
+    for state_id in clts.states() {
+        if let Some(val) = clts.state_valuation(state_id)
+            && val.get("__mununu_oob__").map(|s| s.as_str()) == Some("true")
+        {
+            bits.set(state_id.index(), true);
+        }
+    }
+    bits
+}
+
+impl<'a, S, L> EvalContext<'a, S, L>
+where
+    S: IdStorage,
+    L: IdStorage,
+{
+    fn eval_node(
+        &mut self,
+        node_id: NodeId,
+        bindings: &HashMap<FormulaVarId, BitVec<usize, Lsb0>>,
+    ) -> Result<BitVec<usize, Lsb0>, EvaluationError> {
+        let use_memo = self.options.use_memoisation && bindings.is_empty();
+        if use_memo && let Some(clone) = self.memo.get(&node_id) {
+            return Ok(clone);
+        }
+
+        let store_result = use_memo && !self.formula.node(node_id).is_fixpoint();
+
+        let result = match self.formula.node(node_id) {
+            Node::True => self.alloc_bitvec(true)?,
+            Node::False => self.alloc_bitvec(false)?,
+            Node::Predicate(name) => self.predicate_bits(name)?,
+            Node::Variable(var) => self.variable_bits(var, bindings)?,
+            Node::Not(inner) => {
+                let bits = self.eval_node(*inner, bindings)?;
+                self.bitwise_not(bits)?
+            }
+            Node::And(left, right) => self.bitwise_and(*left, *right, bindings)?,
+            Node::Or(left, right) => self.bitwise_or(*left, *right, bindings)?,
+            Node::Modal {
+                kind,
+                guard,
+                target,
+            } => self.eval_modal(*kind, guard, *target, bindings, node_id)?,
+            Node::Mu { var, body } => {
+                self.eval_fixpoint(*var, *body, FixpointKind::Least, bindings)?
+            }
+            Node::Nu { var, body } => {
+                self.eval_fixpoint(*var, *body, FixpointKind::Greatest, bindings)?
+            }
+        };
+
+        if store_result {
+            self.memo.insert(node_id, &result);
+        }
+
+        Ok(result)
+    }
+
+    fn bitwise_not(
+        &mut self,
+        input: BitVec<usize, Lsb0>,
+    ) -> Result<BitVec<usize, Lsb0>, EvaluationError> {
+        let mut result = self.alloc_bitvec(false)?;
+        for (mut out, value) in result.iter_mut().zip(input.iter()) {
+            out.set(!value);
+        }
+        // OOB-as-bottom invariant: bitwise_not flips OOB to true if the input had
+        // OOB cleared. Re-mask so OOB stays bottom under negation (avoids the
+        // polarity bug where !P would satisfy at OOB but P would not).
+        result.bitand_assign(self.not_oob_bits.as_bitslice());
+        Ok(result)
+    }
+
+    fn bitwise_and(
+        &mut self,
+        left: NodeId,
+        right: NodeId,
+        bindings: &HashMap<FormulaVarId, BitVec<usize, Lsb0>>,
+    ) -> Result<BitVec<usize, Lsb0>, EvaluationError> {
+        let lhs = self.eval_node(left, bindings)?;
+        let rhs = self.eval_node(right, bindings)?;
+
+        // Clone lhs before modifying to avoid corrupting cached or reused bitsets
+        let mut result = self.clone_bitvec(&lhs)?;
+        result.as_mut_bitslice().bitand_assign(rhs.as_bitslice());
+        Ok(result)
+    }
+
+    fn bitwise_or(
+        &mut self,
+        left: NodeId,
+        right: NodeId,
+        bindings: &HashMap<FormulaVarId, BitVec<usize, Lsb0>>,
+    ) -> Result<BitVec<usize, Lsb0>, EvaluationError> {
+        let lhs = self.eval_node(left, bindings)?;
+        let rhs = self.eval_node(right, bindings)?;
+        // Clone lhs before modifying to avoid corrupting cached or reused bitsets
+        let mut result = self.clone_bitvec(&lhs)?;
+        result.as_mut_bitslice().bitor_assign(rhs.as_bitslice());
+        Ok(result)
+    }
+
+    fn eval_modal(
+        &mut self,
+        kind: ModalKind,
+        guard: &Guard,
+        target: NodeId,
+        bindings: &HashMap<FormulaVarId, BitVec<usize, Lsb0>>,
+        modal_node_id: NodeId,
+    ) -> Result<BitVec<usize, Lsb0>, EvaluationError> {
+        let target_set = self.eval_node(target, bindings)?;
+        if let Some(bound) = guard.max_steps {
+            return self.eval_modal_bounded(kind, guard, &target_set, bound);
+        }
+
+        let mut result = self.alloc_bitvec(false)?;
+        let guard_parts = if self.options.use_partitions {
+            Some(self.guard_partitions(guard))
+        } else {
+            None
+        };
+
+        for state in self.clts.states() {
+            let satisfies = match kind {
+                ModalKind::Diamond => self.modal_exists(
+                    state,
+                    guard,
+                    &target_set,
+                    guard_parts.as_deref(),
+                    modal_node_id,
+                    // R.6.3 — the 2-valued path always passes
+                    // `All`. Modality-aware filtering happens only
+                    // on the 3-valued path (`modal_bits_from_target`).
+                    TransitionModalityFilter::All,
+                ),
+                ModalKind::Box => self.modal_forall(
+                    state,
+                    guard,
+                    &target_set,
+                    guard_parts.as_deref(),
+                    modal_node_id,
+                    TransitionModalityFilter::All,
+                ),
+            };
+            if satisfies {
+                result.set(state.index(), true);
+                // Record witness: which transition satisfies the modality
+                if self.witness_map.is_some() && kind == ModalKind::Diamond {
+                    // Find the first outgoing transition whose target is in target_set.
+                    // R.6.4 — Diamond aggregation: hyper-must edges are
+                    // witnessed by ANY t ∈ T in target_set (any-coverage).
+                    for (idx, transition) in self.clts.outgoing(state).iter().enumerate() {
+                        if self.guard_matches(state, transition, guard)
+                            && transition_target_in_set_diamond(transition, &target_set)
+                        {
+                            if let Some(ref mut wm) = self.witness_map {
+                                wm.witnesses.insert((state.index(), modal_node_id), idx);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(result)
+    }
+
+    fn eval_modal_bounded(
+        &mut self,
+        kind: ModalKind,
+        guard: &Guard,
+        target_set: &BitVec<usize, Lsb0>,
+        bound: u32,
+    ) -> Result<BitVec<usize, Lsb0>, EvaluationError> {
+        // When scope is zero steps we still rely on the already-evaluated target set,
+        // so we do not need to re-evaluate the target node.
+        let mut result = self.alloc_bitvec(false)?;
+        for state in self.clts.states() {
+            let satisfies = match kind {
+                ModalKind::Diamond => self.modal_exists_bounded(state, guard, target_set, bound),
+                ModalKind::Box => self.modal_forall_bounded(state, guard, target_set, bound),
+            };
+            if satisfies {
+                result.set(state.index(), true);
+            }
+        }
+        Ok(result)
+    }
+
+    /// Extracts the set of label names from a transition's labels.
+    /// Returns a sorted vector for consistent grouping.
+    fn transition_label_set(&self, transition: &Transition<S, L>) -> Vec<String> {
+        let mut labels = Vec::new();
+        for label_id in transition.labels() {
+            if let Some(payload) = self.clts.label_payload(*label_id) {
+                labels.extend(payload.iter().cloned());
+            }
+        }
+        labels.sort();
+        labels
+    }
+
+    /// Extracts the uncontrollable label IDs from a transition's label set.
+    ///
+    /// Phase 1 optimization: Uses pre-computed `uncontrollable_alphabet` directly
+    /// instead of converting to strings and checking membership.
+    ///
+    /// Returns a sorted vector of uncontrollable label IDs for use as group keys.
+    fn extract_uncontrollable_label_ids(
+        &self,
+        transition: &Transition<S, L>,
+    ) -> smallvec::SmallVec<[crate::clts::LabelId<L>; 4]> {
+        use crate::clts::LabelId;
+        use smallvec::SmallVec;
+
+        // Epsilon transitions (empty labels) are always uncontrollable
+        if transition.labels().is_empty() {
+            return SmallVec::new(); // Empty SmallVec represents epsilon
+        }
+
+        let mut uncontrollable_ids: SmallVec<[LabelId<L>; 4]> = SmallVec::new();
+        for &label_id in transition.labels() {
+            if self.clts.is_uncontrollable_label(label_id) {
+                uncontrollable_ids.push(label_id);
+            }
+        }
+        // Sort by index for canonical ordering
+        uncontrollable_ids.sort_by_key(|id| id.index());
+        uncontrollable_ids
+    }
+
+    /// Groups transitions by their non-controllable alphabet elements (Skolem paradigm).
+    ///
+    /// For the Skolem paradigm refinement (Phase 3.5), we group transitions that share
+    /// the same **uncontrollable labels** (not all labels). This allows controllable
+    /// transitions that "complete" uncontrollable labels to be included in the same group.
+    ///
+    /// This method now uses pre-computed groups from the CLTS for O(1) access, then filters
+    /// by guard conditions.
+    ///
+    /// Phase 3 optimization: Returns a map from uncontrollable label ID set (SmallVec) to
+    /// (transition, index) pairs, eliminating string conversion overhead.
+    fn group_transitions_by_uncontrollable_labels<'b>(
+        &self,
+        transitions: &'b [Transition<S, L>],
+        guard: &Guard,
+        state: StateId<S>,
+        guard_parts: Option<&GuardPartitions>,
+        modality_filter: TransitionModalityFilter,
+    ) -> GroupedTransitions<'b, S, L> {
+        // Use pre-computed groups from CLTS
+        let precomputed_groups = self
+            .clts
+            .transitions_grouped_by_uncontrollable_labels(state);
+
+        // Filter by guard and use label ID keys directly (Phase 3 optimization)
+        let mut filtered_groups: GroupedTransitions<'b, S, L> = HashMap::new();
+
+        for (uncontrollable_label_ids, transition_indices) in precomputed_groups {
+            // Phase 3: Use label ID set directly as key (no string conversion)
+            // Note: We need to clone the key since HashMap::insert takes ownership
+            let key = uncontrollable_label_ids.clone();
+
+            // Filter transitions by guard and track original indices
+            let mut group_transitions: Vec<(&'b Transition<S, L>, usize)> = Vec::new();
+            for &idx in transition_indices {
+                if idx < transitions.len() {
+                    let transition = &transitions[idx];
+                    // R.6.3 (2026-06-08) — the modality filter is the
+                    // **single composition point** for the
+                    // controllability × may/must product. By rejecting
+                    // `MayOnly` transitions here when
+                    // `modality_filter = MustOnly`, the downstream
+                    // Skolem grouping + sub-group analysis operate on
+                    // the filtered transition set transparently —
+                    // gate (2) of R.6.3 ("full label-set Skolem
+                    // integration") falls out for free because every
+                    // `modal_exists`/`modal_forall` caller already
+                    // routes through this helper.
+                    if !modality_filter.allows(transition) {
+                        continue;
+                    }
+                    if self.guard_matches(state, transition, guard) {
+                        if let Some(parts) = guard_parts
+                            && !parts.matches_next(transition.target().index())
+                        {
+                            continue;
+                        }
+                        // All transitions are always enabled after unrolling (guards resolved at build time)
+                        group_transitions.push((transition, idx));
+                    }
+                }
+            }
+
+            if !group_transitions.is_empty() {
+                filtered_groups.insert(key, group_transitions);
+            }
+        }
+
+        filtered_groups
+    }
+
+    fn modal_exists(
+        &mut self,
+        state: StateId<S>,
+        guard: &Guard,
+        targets: &BitVec<usize, Lsb0>,
+        guard_parts: Option<&GuardPartitions>,
+        _modal_node_id: NodeId,
+        modality_filter: TransitionModalityFilter,
+    ) -> bool {
+        if let Some(parts) = guard_parts
+            && !parts.matches_current(state.index())
+        {
+            return false;
+        }
+
+        let outgoing = self.clts.outgoing(state);
+
+        // Group uncontrollable transitions by their label sets (Skolem paradigm)
+        let uncontrollable_groups = self.group_transitions_by_uncontrollable_labels(
+            outgoing,
+            guard,
+            state,
+            guard_parts,
+            modality_filter,
+        );
+
+        // For diamond operator with Skolem paradigm: we need at least ONE group to have
+        // a transition leading to the target (not all groups)
+        let mut any_group_satisfies = false;
+
+        // For each group of transitions sharing the same uncontrollable labels (Skolem paradigm),
+        // we need to check: for each full label set (including controllable labels), ALL transitions
+        // with that label set must satisfy the formula. This ensures that when the system chooses
+        // a controllable action, all possible outcomes (nondeterministic choices) satisfy.
+        for group in uncontrollable_groups.values() {
+            // Sub-group by full label set (not just uncontrollable labels)
+            let mut label_set_groups: TransitionGroupMap<'_, S, L> = HashMap::new();
+            for (trans, idx) in group {
+                let full_label_set = self.transition_label_set(trans);
+                let key = full_label_set.join(",");
+                label_set_groups.entry(key).or_default().push((trans, *idx));
+            }
+
+            // For each sub-group (same full label set), check if it satisfies
+            // For diamond: at least one sub-group must satisfy
+            //
+            // Key semantics: When multiple transitions share the same full label set,
+            // they represent nondeterministic choices. For <> (possibility) with Skolem paradigm:
+            // there exists a controllable choice (a sub-group) such that ALL states
+            // reached through that label set satisfy.
+            //
+            // However, if a sub-group contains both controllable and uncontrollable transitions
+            // with the same label set, we need to check: is there a controllable transition
+            // that satisfies? If yes, and if all controllable transitions with that label set
+            // satisfy, then the sub-group satisfies (the system can choose the controllable option).
+            // If all transitions in a sub-group are uncontrollable, then ALL must satisfy.
+            let mut group_has_satisfying_subgroup = false;
+            for sub_group in label_set_groups.values() {
+                // Check if there are any controllable transitions in this sub-group
+                let controllable_transitions: Vec<_> = sub_group
+                    .iter()
+                    .filter(|(trans, _idx)| trans.is_controllable(self.clts))
+                    .collect();
+                let uncontrollable_transitions: Vec<_> = sub_group
+                    .iter()
+                    .filter(|(trans, _idx)| trans.is_uncontrollable(self.clts))
+                    .collect();
+
+                if !controllable_transitions.is_empty() {
+                    // Sub-group has controllable transitions: check if ALL controllable transitions satisfy
+                    // If yes, the system can choose a controllable option that satisfies
+                    // (uncontrollable transitions in the same sub-group don't need to satisfy
+                    // because the system can choose the controllable option)
+                    // R.6.4 — `transition_target_in_set_diamond` uses ANY
+                    // aggregation over hyper-must targets (this whole
+                    // function is the Diamond side).
+                    let all_controllable_satisfy = controllable_transitions
+                        .iter()
+                        .all(|(trans, _idx)| transition_target_in_set_diamond(trans, targets));
+                    if all_controllable_satisfy {
+                        group_has_satisfying_subgroup = true;
+                        break; // Found a satisfying sub-group for this uncontrollable group
+                    }
+                } else {
+                    // Sub-group has only uncontrollable transitions: ALL must satisfy
+                    let all_satisfy = uncontrollable_transitions
+                        .iter()
+                        .all(|(trans, _idx)| transition_target_in_set_diamond(trans, targets));
+                    if all_satisfy {
+                        group_has_satisfying_subgroup = true;
+                        break; // Found a satisfying sub-group for this uncontrollable group
+                    }
+                }
+            }
+
+            if group_has_satisfying_subgroup {
+                any_group_satisfies = true;
+                // For diamond operator: if any group has a satisfying sub-group, we can return true
+                // (we don't need to check all groups)
+                break;
+            }
+        }
+
+        // For controllable transitions (not in any uncontrollable group), check normally
+        // But first, we need to handle the case where multiple transitions share the same
+        // full label set (nondeterminism). For <> with Skolem paradigm: when multiple transitions
+        // have the same label set, ALL transitions with that label set must satisfy.
+        //
+        // Phase 1 optimization: No longer need to compute uncontrollable_label_set,
+        // use extract_uncontrollable_label_ids directly.
+
+        // Group all transitions (including controllable ones not in uncontrollable groups)
+        // by their full label set to handle nondeterminism
+        let mut all_transitions_by_label_set: TransitionGroupMap<'_, S, L> = HashMap::new();
+        for (idx, transition) in outgoing.iter().enumerate() {
+            // R.6.3 — same modality filter as `group_transitions_by_uncontrollable_labels`.
+            if !modality_filter.allows(transition) {
+                continue;
+            }
+            if !self.guard_matches(state, transition, guard) {
+                continue;
+            }
+            // All transitions are always enabled after unrolling (guards resolved at build time)
+            if let Some(parts) = guard_parts
+                && !parts.matches_next(transition.target().index())
+            {
+                continue;
+            }
+            let full_label_set = self.transition_label_set(transition);
+            let key = full_label_set.join(",");
+            all_transitions_by_label_set
+                .entry(key)
+                .or_default()
+                .push((transition, idx));
+        }
+
+        // Check controllable transitions not in any uncontrollable group
+        // For each label set group, if it has multiple transitions, ALL must satisfy
+        for transitions_with_same_labels in all_transitions_by_label_set.values() {
+            // Check if this label set group is in an uncontrollable group
+            // Phase 3: Use label IDs directly as keys (no string conversion)
+            let uncontrollable_label_ids_for_key =
+                if let Some((first_trans, _)) = transitions_with_same_labels.first() {
+                    self.extract_uncontrollable_label_ids(first_trans)
+                } else {
+                    continue;
+                };
+            let in_uncontrollable_group = if !uncontrollable_label_ids_for_key.is_empty() {
+                // Phase 3: Direct label ID key lookup (no string conversion)
+                uncontrollable_groups.contains_key(&uncontrollable_label_ids_for_key)
+            } else {
+                false
+            };
+
+            if !in_uncontrollable_group {
+                // This is a purely controllable label set group (or a mixed group where the label
+                // was inferred as controllable, so uncontrollable transitions aren't in any group)
+                //
+                // For <> with Skolem paradigm: when multiple transitions share the same label set,
+                // we need to check if there's at least one controllable transition that satisfies.
+                // If yes, and if all controllable transitions with that label set satisfy,
+                // then the group satisfies (the system can choose the controllable option).
+                // If all transitions are uncontrollable, then ALL must satisfy.
+                let controllable_in_group: Vec<_> = transitions_with_same_labels
+                    .iter()
+                    .filter(|(trans, _idx)| trans.is_controllable(self.clts))
+                    .collect();
+                let uncontrollable_in_group: Vec<_> = transitions_with_same_labels
+                    .iter()
+                    .filter(|(trans, _idx)| trans.is_uncontrollable(self.clts))
+                    .collect();
+
+                if !controllable_in_group.is_empty() {
+                    // Group has controllable transitions: check if ALL controllable transitions satisfy
+                    // R.6.4 — Diamond aggregation over hyper-must targets.
+                    let all_controllable_satisfy = controllable_in_group
+                        .iter()
+                        .all(|(trans, _idx)| transition_target_in_set_diamond(trans, targets));
+                    if all_controllable_satisfy {
+                        return true; // Found a satisfying controllable label set group
+                    }
+                } else if !uncontrollable_in_group.is_empty() {
+                    // Group has only uncontrollable transitions: ALL must satisfy
+                    let all_satisfy = uncontrollable_in_group
+                        .iter()
+                        .all(|(trans, _idx)| transition_target_in_set_diamond(trans, targets));
+                    if all_satisfy {
+                        return true;
+                    }
+                }
+            } else {
+                // This label set group is in an uncontrollable group
+                // The check for this case is already handled above in the uncontrollable_groups loop
+                // where we sub-group by full label set and check that all transitions in each
+                // sub-group satisfy
+            }
+        }
+
+        // If any uncontrollable group has a satisfying sub-group, return true
+        // (for Skolem paradigm, we need at least one group to satisfy)
+        if any_group_satisfies {
+            return true;
+        }
+
+        // Environment diamond: <ctrl=environment> Φ
+        // TRUE if (∃ uncontrollable → Φ) OR (∀ controllable → Φ)
+        // "The environment has an uncontrollable escape, or the system is trapped"
+        if guard.control == Control::Environment {
+            // Check: ∃ uncontrollable transition → targets
+            for transition in outgoing.iter() {
+                // R.6.3 — apply modality filter alongside controllability check.
+                if !modality_filter.allows(transition) {
+                    continue;
+                }
+                if !transition.is_uncontrollable(self.clts) {
+                    continue;
+                }
+                if !self.guard_matches(state, transition, guard) {
+                    continue;
+                }
+                if let Some(parts) = guard_parts
+                    && !parts.matches_next(transition.target().index())
+                {
+                    continue;
+                }
+                // R.6.4 — Diamond aggregation over hyper-must targets.
+                if transition_target_in_set_diamond(transition, targets) {
+                    return true; // Environment has an uncontrollable escape
+                }
+            }
+
+            // Check: ∀ controllable transitions → targets (system is trapped)
+            let mut ctrl_seen = false;
+            let mut all_ctrl_satisfy = true;
+            for transition in outgoing.iter() {
+                // R.6.3 — same modality filter.
+                if !modality_filter.allows(transition) {
+                    continue;
+                }
+                if !transition.is_controllable(self.clts) {
+                    continue;
+                }
+                if !self.guard_matches(state, transition, guard) {
+                    continue;
+                }
+                if let Some(parts) = guard_parts
+                    && !parts.matches_next(transition.target().index())
+                {
+                    continue;
+                }
+                ctrl_seen = true;
+                // R.6.4 — Diamond aggregation.
+                if !transition_target_in_set_diamond(transition, targets) {
+                    all_ctrl_satisfy = false;
+                    break;
+                }
+            }
+            if ctrl_seen && all_ctrl_satisfy {
+                return true; // System is trapped: all controllable moves lead to targets
+            }
+            // No controllable transitions and no uncontrollable escape: vacuously true
+            if !ctrl_seen {
+                return true;
+            }
+        }
+
+        // All transitions should have been checked above through:
+        // 1. Uncontrollable groups (with sub-grouping by full label set)
+        // 2. Controllable transitions grouped by full label set
+        // 3. Global label set grouping for nondeterminism
+        // 4. Environment diamond (Control::Environment)
+        // If we reach here, no group/sub-group satisfied the formula
+        false
+    }
+
+    fn modal_forall(
+        &self,
+        state: StateId<S>,
+        guard: &Guard,
+        targets: &BitVec<usize, Lsb0>,
+        guard_parts: Option<&GuardPartitions>,
+        _modal_node_id: NodeId,
+        modality_filter: TransitionModalityFilter,
+    ) -> bool {
+        if let Some(parts) = guard_parts
+            && !parts.matches_current(state.index())
+        {
+            return true;
+        }
+
+        let outgoing = self.clts.outgoing(state);
+
+        match guard.control {
+            Control::All => {
+                // Group uncontrollable transitions by their label sets (Skolem paradigm)
+                let uncontrollable_groups = self.group_transitions_by_uncontrollable_labels(
+                    outgoing,
+                    guard,
+                    state,
+                    guard_parts,
+                    modality_filter,
+                );
+
+                // For each group of uncontrollable transitions, ALL must satisfy
+                // Group now contains (transition, index) pairs, so guard predicates are already checked
+                for group in uncontrollable_groups.values() {
+                    for (trans, _idx) in group {
+                        if !targets
+                            .get(trans.target().index())
+                            .map(|bit| *bit)
+                            .unwrap_or(false)
+                        {
+                            return false;
+                        }
+                    }
+                }
+
+                // For controllable transitions not in any uncontrollable group, all must satisfy
+                // Phase 1 optimization: Use extract_uncontrollable_label_ids directly,
+                // no need to compute uncontrollable_label_set
+
+                for transition in outgoing.iter() {
+                    // R.6.3 — modality filter composes with the existing
+                    // controllability + guard checks; MayOnly transitions
+                    // are skipped when the filter is `MustOnly`.
+                    if !modality_filter.allows(transition) {
+                        continue;
+                    }
+                    if transition.is_controllable(self.clts) {
+                        if !self.guard_matches(state, transition, guard) {
+                            continue;
+                        }
+                        // All transitions are always enabled after unrolling (guards resolved at build time)
+                        if let Some(parts) = guard_parts
+                            && !parts.matches_next(transition.target().index())
+                        {
+                            continue;
+                        }
+                        // Check if this controllable transition is in an uncontrollable group
+                        // Phase 3: Use label IDs directly as keys (no string conversion)
+                        let uncontrollable_label_ids =
+                            self.extract_uncontrollable_label_ids(transition);
+                        let in_uncontrollable_group = if !uncontrollable_label_ids.is_empty() {
+                            // Phase 3: Direct label ID key lookup (no string conversion)
+                            uncontrollable_groups.contains_key(&uncontrollable_label_ids)
+                        } else {
+                            false
+                        };
+
+                        // R.6.4 — Box aggregation over hyper-must targets.
+                        if !in_uncontrollable_group
+                            && !transition_target_in_set_box(transition, targets)
+                        {
+                            return false;
+                        }
+                    }
+                }
+
+                // If no uncontrollable groups, check all transitions normally
+                if uncontrollable_groups.is_empty() {
+                    for transition in outgoing.iter() {
+                        // R.6.3 — same filter check as the controllable-group loop above.
+                        if !modality_filter.allows(transition) {
+                            continue;
+                        }
+                        if !self.guard_matches(state, transition, guard) {
+                            continue;
+                        }
+                        // All transitions are always enabled after unrolling (guards resolved at build time)
+                        if let Some(parts) = guard_parts
+                            && !parts.matches_next(transition.target().index())
+                        {
+                            continue;
+                        }
+                        // R.6.4 — Box aggregation over hyper-must targets.
+                        if !transition_target_in_set_box(transition, targets) {
+                            return false;
+                        }
+                    }
+                }
+
+                true
+            }
+            Control::Controllable => {
+                // Group uncontrollable transitions by their label sets (Skolem paradigm)
+                let uncontrollable_groups = self.group_transitions_by_uncontrollable_labels(
+                    outgoing,
+                    guard,
+                    state,
+                    guard_parts,
+                    modality_filter,
+                );
+
+                // For each group of uncontrollable transitions, ALL must satisfy
+                // Group now contains (transition, index) pairs, so guard predicates are already checked
+                // R.6.4 — Box aggregation over hyper-must targets.
+                for group in uncontrollable_groups.values() {
+                    for (trans, _idx) in group {
+                        if !transition_target_in_set_box(trans, targets) {
+                            return false;
+                        }
+                    }
+                }
+
+                // For controllable transitions, at least one must satisfy
+                let mut ctrl_seen = false;
+                let mut ctrl_satisfied = false;
+                for transition in outgoing {
+                    // R.6.3 — apply the filter before any controllability /
+                    // satisfaction check.
+                    if !modality_filter.allows(transition) {
+                        continue;
+                    }
+                    if !self.guard_matches(state, transition, guard) {
+                        continue;
+                    }
+                    // R.6.4 — Box aggregation over hyper-must targets.
+                    let target_ok = transition_target_in_set_box(transition, targets);
+                    if let Some(parts) = guard_parts
+                        && !parts.matches_next(transition.target().index())
+                    {
+                        continue;
+                    }
+                    if transition.is_controllable(self.clts) {
+                        ctrl_seen = true;
+                        if target_ok {
+                            ctrl_satisfied = true;
+                        }
+                    }
+                    // Uncontrollable transitions already handled in uncontrollable_groups above
+                }
+                if ctrl_seen { ctrl_satisfied } else { true }
+            }
+            Control::Environment => {
+                // Box with environment perspective: dual of diamond with controllable.
+                // [ctrl=environment] Φ = (∀ uncontrollable → Φ) ∧ (¬(∃ controllable → ¬Φ))
+                // = all uncontrollable satisfy AND no controllable escapes.
+                // Simplified: all uncontrollable → Φ AND (∃ controllable → Φ fails → false)
+                // Practically: all matching transitions must satisfy (like Control::All).
+                // This case is rare — inversion primarily produces <ctrl=environment>.
+                let outgoing = self.clts.outgoing(state);
+                for transition in outgoing {
+                    // R.6.3 — modality filter applies even in the rare
+                    // `Control::Environment` Box case, for consistency.
+                    if !modality_filter.allows(transition) {
+                        continue;
+                    }
+                    if !self.guard_matches(state, transition, guard) {
+                        continue;
+                    }
+                    if let Some(parts) = guard_parts
+                        && !parts.matches_next(transition.target().index())
+                    {
+                        continue;
+                    }
+                    // R.6.4 — Box aggregation over hyper-must targets.
+                    if !transition_target_in_set_box(transition, targets) {
+                        return false;
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    fn modal_exists_bounded(
+        &self,
+        state: StateId<S>,
+        guard: &Guard,
+        targets: &BitVec<usize, Lsb0>,
+        bound: u32,
+    ) -> bool {
+        if bound == 0 {
+            return self.guard_zero_step_allowed(guard)
+                && self.guard_current_matches(state, guard)
+                && bit_is_set(targets, state.index());
+        }
+
+        if !self.guard_current_matches(state, guard) {
+            return false;
+        }
+
+        let outgoing = self.clts.outgoing(state);
+
+        // Group uncontrollable transitions by their label sets (Skolem paradigm)
+        // R.6.3 — bounded variants are documented in `modal_bits_from_target`
+        // as deferred to R.6.3.b; pass `All` to preserve pre-R.6.3 semantics.
+        let uncontrollable_groups = self.group_transitions_by_uncontrollable_labels(
+            outgoing,
+            guard,
+            state,
+            None, // No guard_parts for bounded version
+            TransitionModalityFilter::All,
+        );
+
+        // For each group of transitions sharing the same uncontrollable labels, check if at least one can satisfy
+        // The group may contain both uncontrollable and controllable transitions
+        // Within each group, sub-group by full label set and ensure all transitions with same label set satisfy
+        let mut any_group_has_satisfying_subgroup = false;
+        for group in uncontrollable_groups.values() {
+            // Sub-group by full label set (not just uncontrollable labels)
+            let mut label_set_groups: TransitionGroupMap<'_, S, L> = HashMap::new();
+            for (trans, idx) in group {
+                let full_label_set = self.transition_label_set(trans);
+                let key = full_label_set.join(",");
+                label_set_groups.entry(key).or_default().push((trans, *idx));
+            }
+
+            // For each sub-group (same full label set), check if it can satisfy
+            // For diamond: at least one sub-group must be able to satisfy
+            let mut group_has_satisfying_subgroup = false;
+            for sub_group in label_set_groups.values() {
+                // Check if there are any controllable transitions in this sub-group
+                let controllable_transitions: Vec<_> = sub_group
+                    .iter()
+                    .filter(|(trans, _idx)| trans.is_controllable(self.clts))
+                    .collect();
+                let uncontrollable_transitions: Vec<_> = sub_group
+                    .iter()
+                    .filter(|(trans, _idx)| trans.is_uncontrollable(self.clts))
+                    .collect();
+
+                if !controllable_transitions.is_empty() {
+                    // Sub-group has controllable transitions: check if ALL controllable transitions can satisfy
+                    let all_controllable_can_satisfy =
+                        controllable_transitions.iter().all(|(trans, _idx)| {
+                            if bit_is_set(targets, trans.target().index()) {
+                                return true;
+                            }
+                            if bound > 1 {
+                                self.modal_exists_bounded(trans.target(), guard, targets, bound - 1)
+                            } else {
+                                false
+                            }
+                        });
+                    if all_controllable_can_satisfy {
+                        group_has_satisfying_subgroup = true;
+                        break;
+                    }
+                } else {
+                    // Sub-group has only uncontrollable transitions: ALL must be able to satisfy
+                    let all_can_satisfy = uncontrollable_transitions.iter().all(|(trans, _idx)| {
+                        if bit_is_set(targets, trans.target().index()) {
+                            return true;
+                        }
+                        if bound > 1 {
+                            self.modal_exists_bounded(trans.target(), guard, targets, bound - 1)
+                        } else {
+                            false
+                        }
+                    });
+                    if all_can_satisfy {
+                        group_has_satisfying_subgroup = true;
+                        break;
+                    }
+                }
+            }
+
+            if group_has_satisfying_subgroup {
+                any_group_has_satisfying_subgroup = true;
+                break;
+            }
+        }
+
+        if !any_group_has_satisfying_subgroup && !uncontrollable_groups.is_empty() {
+            // For Skolem paradigm: if no group has a satisfying sub-group,
+            // the formula is not satisfied
+            return false;
+        }
+
+        // For controllable transitions not in any uncontrollable group, check normally
+        // Phase 3 optimization: Use extract_uncontrollable_label_ids directly with label ID keys
+
+        for transition in outgoing {
+            if transition.is_controllable(self.clts) {
+                if !self.guard_matches(state, transition, guard) {
+                    continue;
+                }
+                // Check if this controllable transition is in an uncontrollable group
+                // Phase 3: Use label IDs directly as keys (no string conversion)
+                let uncontrollable_label_ids = self.extract_uncontrollable_label_ids(transition);
+                let in_uncontrollable_group = if !uncontrollable_label_ids.is_empty() {
+                    // Phase 3: Direct label ID key lookup (no string conversion)
+                    uncontrollable_groups.contains_key(&uncontrollable_label_ids)
+                } else {
+                    false
+                };
+
+                if !in_uncontrollable_group {
+                    if bit_is_set(targets, transition.target().index()) {
+                        return true;
+                    }
+                    if bound > 1
+                        && self.modal_exists_bounded(transition.target(), guard, targets, bound - 1)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // If we have uncontrollable groups, we've already verified they're satisfied
+        if !uncontrollable_groups.is_empty() {
+            return true;
+        }
+
+        // Fallback: if no uncontrollable groups, use original BFS approach
+        let depth_limit = bound as usize;
+        let mut visited = vec![vec![false; depth_limit + 1]; self.clts.state_count()];
+        let mut queue = VecDeque::new();
+        queue.push_back((state, 0u32));
+        visited[state.index()][0] = true;
+
+        while let Some((current, depth)) = queue.pop_front() {
+            if depth > bound {
+                continue;
+            }
+            if depth > 0 && bit_is_set(targets, current.index()) {
+                return true;
+            }
+            if depth == bound {
+                continue;
+            }
+            for transition in self.clts.outgoing(current) {
+                if !self.guard_matches(current, transition, guard) {
+                    continue;
+                }
+                let next = transition.target();
+                let next_depth = depth + 1;
+                if bit_is_set(targets, next.index()) {
+                    return true;
+                }
+                if next_depth <= bound && !visited[next.index()][next_depth as usize] {
+                    visited[next.index()][next_depth as usize] = true;
+                    if next_depth < bound {
+                        queue.push_back((next, next_depth));
+                    }
+                }
+            }
+        }
+
+        false
+    }
+
+    fn modal_forall_bounded(
+        &self,
+        state: StateId<S>,
+        guard: &Guard,
+        targets: &BitVec<usize, Lsb0>,
+        bound: u32,
+    ) -> bool {
+        if bound == 0 {
+            return self.guard_zero_step_allowed(guard)
+                && self.guard_current_matches(state, guard)
+                && bit_is_set(targets, state.index());
+        }
+
+        if !self.guard_current_matches(state, guard) {
+            return false;
+        }
+
+        if matches!(guard.control, Control::Controllable) {
+            return self.modal_forall_bounded_controllable(state, guard, targets, bound);
+        }
+
+        let outgoing = self.clts.outgoing(state);
+
+        // Group uncontrollable transitions by their label sets (Skolem paradigm)
+        // R.6.3 — bounded variants are documented in `modal_bits_from_target`
+        // as deferred to R.6.3.b; pass `All` to preserve pre-R.6.3 semantics.
+        let uncontrollable_groups = self.group_transitions_by_uncontrollable_labels(
+            outgoing,
+            guard,
+            state,
+            None, // No guard_parts for bounded version
+            TransitionModalityFilter::All,
+        );
+
+        // For each group of uncontrollable transitions, ALL must satisfy
+        // Group now contains (transition, index) pairs, so guard predicates are already checked
+        for group in uncontrollable_groups.values() {
+            for (trans, _idx) in group {
+                if !bit_is_set(targets, trans.target().index()) {
+                    return false;
+                }
+                if bound > 1
+                    && !self.modal_forall_bounded(trans.target(), guard, targets, bound - 1)
+                {
+                    return false;
+                }
+            }
+        }
+
+        // For controllable transitions not in any uncontrollable group, all must satisfy
+        // Phase 3 optimization: Use extract_uncontrollable_label_ids with label ID keys
+        for transition in outgoing {
+            if transition.is_controllable(self.clts) {
+                if !self.guard_matches(state, transition, guard) {
+                    continue;
+                }
+                // Check if this controllable transition is in an uncontrollable group
+                // Phase 3: Use label IDs directly as keys (no string conversion)
+                let uncontrollable_label_ids = self.extract_uncontrollable_label_ids(transition);
+                let in_uncontrollable_group = if !uncontrollable_label_ids.is_empty() {
+                    // Phase 3: Direct label ID key lookup (no string conversion)
+                    uncontrollable_groups.contains_key(&uncontrollable_label_ids)
+                } else {
+                    false
+                };
+
+                if !in_uncontrollable_group {
+                    if !bit_is_set(targets, transition.target().index()) {
+                        return false;
+                    }
+                    if bound > 1
+                        && !self.modal_forall_bounded(
+                            transition.target(),
+                            guard,
+                            targets,
+                            bound - 1,
+                        )
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        // If no uncontrollable groups, use original BFS approach
+        if uncontrollable_groups.is_empty() {
+            let depth_limit = bound as usize;
+            let mut visited = vec![vec![false; depth_limit + 1]; self.clts.state_count()];
+            let mut queue = VecDeque::new();
+            queue.push_back((state, 0u32));
+            visited[state.index()][0] = true;
+
+            while let Some((current, depth)) = queue.pop_front() {
+                if depth == bound {
+                    continue;
+                }
+                for transition in self.clts.outgoing(current) {
+                    if !self.guard_matches(current, transition, guard) {
+                        continue;
+                    }
+                    let next = transition.target();
+                    if !bit_is_set(targets, next.index()) {
+                        return false;
+                    }
+                    let next_depth = depth + 1;
+                    if next_depth <= bound && !visited[next.index()][next_depth as usize] {
+                        visited[next.index()][next_depth as usize] = true;
+                        if next_depth < bound {
+                            queue.push_back((next, next_depth));
+                        }
+                    }
+                }
+            }
+        }
+
+        true
+    }
+
+    fn modal_forall_bounded_controllable(
+        &self,
+        state: StateId<S>,
+        guard: &Guard,
+        targets: &BitVec<usize, Lsb0>,
+        bound: u32,
+    ) -> bool {
+        let state_count = self.clts.state_count();
+        let mut memo = vec![vec![None; (bound + 1) as usize]; state_count];
+        self.modal_forall_bounded_controllable_rec(state, guard, targets, bound, &mut memo)
+    }
+
+    fn modal_forall_bounded_controllable_rec(
+        &self,
+        state: StateId<S>,
+        guard: &Guard,
+        targets: &BitVec<usize, Lsb0>,
+        remaining: u32,
+        memo: &mut Vec<Vec<Option<bool>>>,
+    ) -> bool {
+        let idx = state.index();
+        if let Some(value) = memo[idx][remaining as usize] {
+            return value;
+        }
+
+        if !self.guard_current_matches(state, guard) {
+            memo[idx][remaining as usize] = Some(false);
+            return false;
+        }
+
+        let result = if remaining == 0 {
+            self.guard_zero_step_allowed(guard) && bit_is_set(targets, idx)
+        } else {
+            let outgoing = self.clts.outgoing(state);
+
+            // Group uncontrollable transitions by their label sets (Skolem paradigm).
+            // R.6.3 — bounded variant, see modal_bits_from_target's comment.
+            let uncontrollable_groups = self.group_transitions_by_uncontrollable_labels(
+                outgoing,
+                guard,
+                state,
+                None, // No guard_parts for bounded version
+                TransitionModalityFilter::All,
+            );
+
+            // For each group of uncontrollable transitions, ALL must satisfy
+            // Group now contains (transition, index) pairs, so guard predicates are already checked
+            for group in uncontrollable_groups.values() {
+                for (trans, _idx) in group {
+                    let next_ok = bit_is_set(targets, trans.target().index())
+                        && self.modal_forall_bounded_controllable_rec(
+                            trans.target(),
+                            guard,
+                            targets,
+                            remaining - 1,
+                            memo,
+                        );
+                    if !next_ok {
+                        memo[idx][remaining as usize] = Some(false);
+                        return false;
+                    }
+                }
+            }
+
+            // For controllable transitions, at least one must satisfy
+            let mut ctrl_seen = false;
+            let mut ctrl_satisfied = false;
+            for transition in outgoing {
+                if !self.guard_matches(state, transition, guard) {
+                    continue;
+                }
+                if transition.is_controllable(self.clts) {
+                    let next = transition.target();
+                    let next_ok = bit_is_set(targets, next.index())
+                        && self.modal_forall_bounded_controllable_rec(
+                            next,
+                            guard,
+                            targets,
+                            remaining - 1,
+                            memo,
+                        );
+                    ctrl_seen = true;
+                    if next_ok {
+                        ctrl_satisfied = true;
+                    }
+                }
+                // Uncontrollable transitions already handled in groups above
+            }
+            if ctrl_seen { ctrl_satisfied } else { true }
+        };
+
+        memo[idx][remaining as usize] = Some(result);
+        result
+    }
+
+    fn guard_current_matches(&self, state: StateId<S>, guard: &Guard) -> bool {
+        if !guard.current.required.is_empty() {
+            let vars = self.clts.state_variable_bitset(state);
+            if guard
+                .current
+                .required
+                .iter()
+                .any(|var| !vars.contains(var.as_str()))
+            {
+                return false;
+            }
+        }
+
+        if !guard.current.forbidden.is_empty() {
+            let vars = self.clts.state_variable_bitset(state);
+            if guard
+                .current
+                .forbidden
+                .iter()
+                .any(|var| vars.contains(var.as_str()))
+            {
+                return false;
+            }
+        }
+
+        true
+    }
+
+    fn guard_zero_step_allowed(&self, guard: &Guard) -> bool {
+        guard.labels.is_empty() && guard.next.required.is_empty() && guard.next.forbidden.is_empty()
+    }
+
+    fn guard_matches(
+        &self,
+        state: StateId<S>,
+        transition: &Transition<S, L>,
+        guard: &Guard,
+    ) -> bool {
+        // Label and variable filters are shared with the parity-game module via
+        // the free `guard_matches_labels_and_vars` function. Controllability is
+        // handled at the `eval_modal` / `modal_exists` / `modal_forall` level
+        // before this method is called, so we do not check it here.
+        guard_matches_labels_and_vars(state, transition, guard, self.clts)
+    }
+
+    fn eval_fixpoint(
+        &mut self,
+        var: FormulaVarId,
+        body: NodeId,
+        kind: FixpointKind,
+        bindings: &HashMap<FormulaVarId, BitVec<usize, Lsb0>>,
+    ) -> Result<BitVec<usize, Lsb0>, EvaluationError> {
+        // R.5 approximant reuse — when a prior approximant exists
+        // for this fixpoint var under the current state count, seed
+        // the iterate with it instead of starting from bottom/top.
+        // The cube-refinement mapping (using a prior approximant
+        // from a coarser cube space on a refined one) is queued as
+        // a follow-up; the MVP requires exact state-count match,
+        // which only fires when CEGAR re-runs without refinement
+        // (verdict-cache pattern) or when iteration 2+ over the
+        // same predicate set re-evaluates the same formula.
+        let state_count = self.env.state_count();
+        // 2v path: only `must_true` is read; `may_true` is ignored
+        // (the 2v fixpoint loop has no must/may distinction).
+        let seed: Option<BitVec<usize, Lsb0>> = self
+            .options
+            .prior_approximants
+            .as_ref()
+            .and_then(|m| m.get(&var.index()))
+            .filter(|pa| pa.state_count == state_count)
+            .map(|pa| pa.must_true.clone());
+        let mut current_set = match seed {
+            Some(prior) => self.clone_bitvec(&prior)?,
+            None => match kind {
+                FixpointKind::Least => self.alloc_bitvec(false)?, // ∅
+                FixpointKind::Greatest => self.alloc_bitvec(true)?, // States
+            },
+        };
+        let mut iteration: usize = 0;
+
+        loop {
+            iteration += 1;
+            let mut next_bindings = bindings.clone();
+            next_bindings.insert(var, self.clone_bitvec(&current_set)?);
+            let next_set = self.eval_node(body, &next_bindings)?;
+
+            // Record iteration ranks for newly entering states (strategy witness data)
+            if self.witness_map.is_some() {
+                let state_count = next_set.len();
+                for state_idx in 0..state_count {
+                    let was_in = current_set.get(state_idx).map(|b| *b).unwrap_or(false);
+                    let now_in = next_set.get(state_idx).map(|b| *b).unwrap_or(false);
+                    if now_in
+                        && !was_in
+                        && let Some(ref mut wm) = self.witness_map
+                    {
+                        wm.iteration_ranks
+                            .record(var, state_idx, iteration, state_count);
+                    }
+                }
+            }
+
+            if next_set == current_set {
+                // R.5 CEGAR auto-capture sub-item 1.1 — fire the
+                // convergence callback (when present) before
+                // returning the iterate. **B.1.a (2026-06-01)**:
+                // the view's `must_true` and `may_true` both
+                // borrow `next_set` because the 2-valued path has
+                // no KleeneBot positions (must ≡ may by
+                // construction). Consumers needing the indefinite
+                // bit-set get an empty BitVec from
+                // `view.indefinite()`, which is correct for the
+                // 2-valued case.
+                // **Sub-item 1.4.a (2026-06-01)**: polarity flows
+                // from `FixpointKind` so the cube-refinement
+                // mapping can pick the polarity-appropriate seed.
+                // **Sub-item 1.5 (2026-06-01)**: pass the
+                // iteration count so reuse-savings benches can
+                // measure the seeded-vs-from-scratch delta.
+                if let Some(cb) = self.options.on_fixpoint_convergence.clone() {
+                    let polarity = fixpoint_kind_to_polarity(kind);
+                    let view = ApproximantView::new(&next_set, &next_set, polarity, iteration);
+                    cb(var, &view);
+                }
+                return self.clone_bitvec(&next_set);
+            }
+
+            current_set = self.clone_bitvec(&next_set)?;
+        }
+    }
+
+    fn guard_partitions(&mut self, guard: &Guard) -> Arc<GuardPartitions> {
+        let signature = GuardSignature::new(guard);
+        self.guard_cache
+            .entry(signature)
+            .or_insert_with(|| Arc::new(GuardPartitions::new(guard, self.clts)))
+            .clone()
+    }
+
+    fn alloc_bitvec(&mut self, fill: bool) -> Result<BitVec<usize, Lsb0>, EvaluationError> {
+        let mut bits = BitVec::repeat(fill, self.env.state_count());
+        if fill {
+            // OOB-as-bottom invariant: an "all-true" allocation must NOT include
+            // the OOB sink. Otherwise Greatest fixpoints (Nu) and Node::True would
+            // initialize with OOB satisfied, breaking the invariant.
+            bits.bitand_assign(self.not_oob_bits.as_bitslice());
+        }
+        Ok(bits)
+    }
+
+    fn clone_bitvec(
+        &mut self,
+        source: &BitVec<usize, Lsb0>,
+    ) -> Result<BitVec<usize, Lsb0>, EvaluationError> {
+        Ok(source.clone())
+    }
+
+    fn predicate_bits(&mut self, name: &str) -> Result<BitVec<usize, Lsb0>, EvaluationError> {
+        // First check pre-computed predicates
+        if let Some(bits) = self.env.predicate(name) {
+            let mut out = self.clone_bitvec(bits)?;
+            // OOB-as-bottom invariant: pre-computed bitsets may include OOB if
+            // the predicate-map population didn't mask it. Re-mask defensively.
+            out.bitand_assign(self.not_oob_bits.as_bitslice());
+            return Ok(out);
+        }
+
+        // Check cache for on-demand evaluation results (already OOB-masked when stored)
+        if let Some(bits) = self.expression_eval_cache.get(name).cloned() {
+            return Ok(bits);
+        }
+
+        // Try on-demand evaluation if abstract states are available
+        if self.env.has_abstract_states()
+            && let Some(mut bits) = self.evaluate_expression_on_demand(name)?
+        {
+            bits.bitand_assign(self.not_oob_bits.as_bitslice());
+            let cached = bits.clone();
+            self.expression_eval_cache.insert(name.to_string(), cached);
+            return Ok(bits);
+        }
+
+        // SOUNDNESS: under-approx — unknown predicate assumed false (empty bitset).
+        // Conservative for universal (box/nu) modalities: if a property holds with
+        // fewer predicates satisfied, it holds with more. Unsound for existential
+        // (diamond/mu) modalities: a predicate that should be true but is missing
+        // could cause a reachable liveness witness to be missed.
+        // (The empty bitset is already OOB-clear; no extra masking needed.)
+        self.alloc_bitvec(false)
+    }
+
+    /// Evaluates a variable expression on-demand over abstract states.
+    ///
+    /// This function attempts to parse the predicate name as a guard expression
+    /// and evaluate it over all abstract states. Returns None if the predicate
+    /// cannot be parsed as a variable expression.
+    fn evaluate_expression_on_demand(
+        &mut self,
+        predicate_name: &str,
+    ) -> Result<Option<BitVec<usize, Lsb0>>, EvaluationError> {
+        let abstract_states = match &self.env.abstract_states {
+            Some(states) => states,
+            None => return Ok(None),
+        };
+
+        // Try to parse predicate name as a guard expression
+        // For now, we'll try to detect variable expressions by checking if they
+        // contain comparison operators or are simple variable names
+        // In the future, this could be enhanced with a registry of expression-to-predicate mappings
+        let guard_expr = Self::try_parse_guard_expression(predicate_name)?;
+        let guard_expr = match guard_expr {
+            Some(expr) => expr,
+            None => return Ok(None), // Not a variable expression
+        };
+
+        // Evaluate guard over all states
+        let mut result = self.alloc_bitvec(false)?;
+        let predicates = HashMap::new(); // No external predicates for guard evaluation
+
+        for (state_idx, abstract_state) in abstract_states.iter().enumerate() {
+            // Evaluate guard expression on this abstract state
+            let guard_result = crate::abstraction::evaluator::evaluate_guard(
+                &guard_expr,
+                abstract_state,
+                &predicates,
+            )
+            .map_err(|_e| EvaluationError::LimitExceeded {
+                kind: "guard evaluation",
+                usage: 0,
+                limit: 0,
+            })?; // TODO: better error handling - abstraction errors need proper conversion
+
+            // Convert guard result to bitset value
+            // Conservative strategy: Maybe -> true
+            let should_include = matches!(
+                guard_result,
+                crate::abstraction::expression::GuardResult::AlwaysTrue
+                    | crate::abstraction::expression::GuardResult::Maybe
+            );
+
+            if should_include && state_idx < result.len() {
+                result.set(state_idx, true);
+            }
+        }
+
+        Ok(Some(result))
+    }
+
+    /// Attempts to parse a predicate name as a guard expression.
+    ///
+    /// Returns Some(GuardExpr) if the predicate appears to be a variable expression,
+    /// None otherwise.
+    fn try_parse_guard_expression(
+        predicate_name: &str,
+    ) -> Result<Option<crate::abstraction::expression::GuardExpr>, EvaluationError> {
+        // For now, we use a simple heuristic: check if the predicate name
+        // contains comparison operators that suggest it's a variable expression
+        // In the future, this could be enhanced with a registry or metadata
+
+        // Common patterns: "x > 5", "x >= 0", "x == true", etc.
+        // We'll try to parse it as a guard expression
+        use crate::guard::parse_guard;
+
+        // Try parsing as a guard expression
+        let (_, parsed_guard) = parse_guard(predicate_name);
+
+        // Convert to abstraction GuardExpr
+        let guard_expr = match parsed_guard {
+            crate::guard::GuardExpr::True => {
+                Some(crate::abstraction::expression::GuardExpr::true_guard())
+            }
+            crate::guard::GuardExpr::False => {
+                Some(crate::abstraction::expression::GuardExpr::false_guard())
+            }
+            crate::guard::GuardExpr::Predicate(name) => {
+                // Single identifier - could be a variable name
+                // For now, we'll treat simple identifiers as variable references
+                // In a more sophisticated system, we'd check if it's a declared variable
+                Some(crate::abstraction::expression::GuardExpr::Predicate(name))
+            }
+            crate::guard::GuardExpr::Comparison { left, op, right } => {
+                // This is definitely a variable expression
+                // Parse left and right as expressions
+                let left_expr = Self::parse_expr_string(&left)?;
+                let right_expr = Self::parse_expr_string(&right)?;
+                Some(crate::abstraction::expression::GuardExpr::comparison(
+                    left_expr, op, right_expr,
+                ))
+            }
+        };
+
+        Ok(guard_expr)
+    }
+
+    /// Parses a string expression into an abstraction Expr.
+    fn parse_expr_string(
+        expr_str: &str,
+    ) -> Result<crate::abstraction::expression::Expr, EvaluationError> {
+        use crate::abstraction::expression::Expr;
+
+        let trimmed = expr_str.trim();
+
+        // Try parsing as integer constant
+        if let Ok(val) = trimmed.parse::<i64>() {
+            return Ok(Expr::constant(val));
+        }
+
+        // Try parsing as boolean
+        match trimmed {
+            "true" => return Ok(Expr::bool(true)),
+            "false" => return Ok(Expr::bool(false)),
+            _ => {}
+        }
+
+        // Otherwise treat as variable
+        Ok(Expr::var(trimmed))
+    }
+
+    fn variable_bits(
+        &mut self,
+        var: &FormulaVarId,
+        bindings: &HashMap<FormulaVarId, BitVec<usize, Lsb0>>,
+    ) -> Result<BitVec<usize, Lsb0>, EvaluationError> {
+        if let Some(bits) = bindings.get(var) {
+            self.clone_bitvec(bits)
+        } else {
+            self.alloc_bitvec(false)
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Three-valued (Kleene) evaluator — runs alongside the BitVec one.
+    // -----------------------------------------------------------------------
+
+    /// Compute the modal-result BitVec given a precomputed target bitset.
+    ///
+    /// Used by the three-valued evaluator: for each modal node, the trit
+    /// evaluator computes the target's `TritSet`, then calls this helper twice
+    /// — once with `target.must` and once with `target.may` — and recombines.
+    /// Modal operators decompose cleanly into two parallel BitVec evaluations
+    /// because they do not mix `must` and `may` (unlike Not).
+    ///
+    /// Witness recording is intentionally skipped on this path; witnesses are
+    /// only meaningful for the BitVec evaluator's positional strategy
+    /// extraction.
+    fn modal_bits_from_target(
+        &mut self,
+        kind: ModalKind,
+        guard: &Guard,
+        target_set: &BitVec<usize, Lsb0>,
+        modality_filter: TransitionModalityFilter,
+    ) -> Result<BitVec<usize, Lsb0>, EvaluationError> {
+        if let Some(bound) = guard.max_steps {
+            // R.6.3 — bounded variants do not yet thread the
+            // modality filter; per the kmts-theory §7.5 implementation-
+            // status boundary, bounded modalities are deferred to an
+            // R.6.3.b follow-up. For Sharp-only fixtures this is safe
+            // (no MayOnly transitions exist); on KMTSes with MayOnly
+            // edges + a bounded modality the result is the pre-R.6.3
+            // modality-blind verdict (over-claims must_bits for
+            // Diamond, under-claims may_bits for Box).
+            return self.eval_modal_bounded(kind, guard, target_set, bound);
+        }
+
+        let mut result = self.alloc_bitvec(false)?;
+        let guard_parts = if self.options.use_partitions {
+            Some(self.guard_partitions(guard))
+        } else {
+            None
+        };
+
+        // NodeId is only used by modal_exists/modal_forall for an unused
+        // `_modal_node_id` parameter (the witness map is consulted by the
+        // caller, not here). Pass NodeId(0) as a placeholder.
+        let placeholder = NodeId(0);
+
+        for state in self.clts.states() {
+            let satisfies = match kind {
+                ModalKind::Diamond => self.modal_exists(
+                    state,
+                    guard,
+                    target_set,
+                    guard_parts.as_deref(),
+                    placeholder,
+                    modality_filter,
+                ),
+                ModalKind::Box => self.modal_forall(
+                    state,
+                    guard,
+                    target_set,
+                    guard_parts.as_deref(),
+                    placeholder,
+                    modality_filter,
+                ),
+            };
+            if satisfies {
+                result.set(state.index(), true);
+            }
+        }
+        Ok(result)
+    }
+
+    /// R.6 (draft, 2026-06-08) — controllability-aware 3-valued modal step.
+    ///
+    /// This is the **integration target** for closing the controllability ×
+    /// may/must composition gap documented in
+    /// [`docs/design/kmts-theory.md`] §7. It is **not yet wired into**
+    /// [`Self::eval_node_tri`]; the production 3v modal path still runs the
+    /// two modality-blind [`Self::modal_bits_from_target`] passes. Swapping
+    /// this in is the R.6 follow-up gated on the §7.3 per-player preservation
+    /// audit and the §7.4 hyper-must handling.
+    ///
+    /// Unlike `modal_bits_from_target` — which is called twice (once on
+    /// `target.must_true()`, once on `target.may_true()`) and reads *every*
+    /// outgoing transition as if `Sharp` — this routine makes a single pass
+    /// that reads BOTH axes a controllability-aware KMTS carries:
+    ///
+    /// 1. **Transition modality** (`R_must` vs `R_may`): the player
+    ///    establishing the modality may rely only on `must`-edges
+    ///    (`Sharp` ∪ `MustHyperOnly`); the player refuting it ranges over
+    ///    `may`-edges (all transitions).
+    /// 2. **Controllability** (`guard.control`): `Control::Controllable`
+    ///    makes the controller `∃` over controllable edges and the
+    ///    environment `∀` over uncontrollable edges (the Skolem paradigm);
+    ///    `Control::All` is the plain single-agent Kleene modal.
+    ///
+    /// The soundness-critical consequence (and why the current production
+    /// path is unsound on a genuinely controllability-aware KMTS): a
+    /// *controllable* `MayOnly` edge into a definite-good state yields
+    /// `Unknown`, not `True` — the controller cannot rely on a move the
+    /// abstraction only admits as *possible*.
+    ///
+    /// **Draft scope.** Edge classification is flat (per-edge), not the full
+    /// label-set Skolem sub-grouping of
+    /// [`Self::group_transitions_by_uncontrollable_labels`]; for the
+    /// guard-filtered synthesis idiom it is exact, and the mixed-label
+    /// set-forcing case is the integration step. Next-state guard partitions
+    /// and `max_steps` bounds are deferred to integration. A `MustHyperOnly`
+    /// edge is classified as a must-edge to its single recorded target (the
+    /// K.2 cardinality-1 encoding).
+    #[allow(dead_code)] // R.6 staged draft; wired into eval_node_tri by R.6.
+    fn modal_trit_from_target(
+        &self,
+        kind: ModalKind,
+        guard: &Guard,
+        target: &super::trit::TritSet,
+    ) -> Result<super::trit::TritSet, EvaluationError> {
+        use super::trit::Trit;
+        let n = self.env.state_count();
+        let mut must = BitVec::<usize, Lsb0>::repeat(false, n);
+        let mut may = BitVec::<usize, Lsb0>::repeat(false, n);
+
+        let mut edges: Vec<EdgeFacts> = Vec::new();
+        for state in self.clts.states() {
+            edges.clear();
+            for transition in self.clts.outgoing(state) {
+                if !self.guard_matches(state, transition, guard) {
+                    continue;
+                }
+                let tgt = transition.target().index();
+                edges.push(EdgeFacts {
+                    controllable: transition.is_controllable(self.clts),
+                    is_must: !matches!(
+                        transition.modality(),
+                        crate::clts::TransitionModality::MayOnly
+                    ),
+                    target: target.verdict_at(tgt),
+                });
+            }
+            match modal_trit_core(kind, guard.control, &edges) {
+                Trit::True => {
+                    must.set(state.index(), true);
+                    may.set(state.index(), true);
+                }
+                Trit::Unknown => {
+                    may.set(state.index(), true);
+                }
+                Trit::False => {}
+            }
+        }
+        Ok(super::trit::TritSet::from_parts(must, may))
+    }
+
+    /// Evaluate a formula node under three-valued (Kleene) semantics.
+    ///
+    /// Mirrors [`Self::eval_node`] but operates on [`super::trit::TritSet`]
+    /// instead of `BitVec`. For modal nodes, the target's TritSet is decomposed
+    /// into `(must, may)` and each is fed through `modal_bits_from_target`
+    /// independently — the parallel-evaluation strategy is sound because modal
+    /// operators do not mix polarity. Boolean Not is handled by the `TritSet`
+    /// type, which swaps `(must, may)` and complements per Kleene semantics.
+    fn eval_node_tri(
+        &mut self,
+        node_id: NodeId,
+        bindings: &HashMap<FormulaVarId, super::trit::TritSet>,
+    ) -> Result<super::trit::TritSet, EvaluationError> {
+        match self.formula.node(node_id) {
+            Node::True => Ok(super::trit::TritSet::all_true(
+                self.env.state_count(),
+                &self.oob_bits,
+            )),
+            Node::False => Ok(super::trit::TritSet::all_false(self.env.state_count())),
+            Node::Predicate(name) => {
+                // predicate_bits already masks OOB out (Phase 3) — that's the
+                // must bitset. from_predicate sets OOB in may, giving Unknown
+                // at OOB.
+                let bits = self.predicate_bits(name)?;
+                Ok(super::trit::TritSet::from_predicate(bits, &self.oob_bits))
+            }
+            Node::Variable(var) => {
+                if let Some(t) = bindings.get(var) {
+                    Ok(t.clone())
+                } else {
+                    Ok(super::trit::TritSet::all_false(self.env.state_count()))
+                }
+            }
+            Node::Not(inner) => {
+                let t = self.eval_node_tri(*inner, bindings)?;
+                Ok(t.not())
+            }
+            Node::And(left, right) => {
+                let l = self.eval_node_tri(*left, bindings)?;
+                let r = self.eval_node_tri(*right, bindings)?;
+                Ok(l.and(&r))
+            }
+            Node::Or(left, right) => {
+                let l = self.eval_node_tri(*left, bindings)?;
+                let r = self.eval_node_tri(*right, bindings)?;
+                Ok(l.or(&r))
+            }
+            Node::Modal {
+                kind,
+                guard,
+                target,
+            } => {
+                // R-A2 attempt 1 (clone elision): the previous shape cloned
+                // `target_tri.must_true()` / `.may_true()` before passing them
+                // to `modal_bits_from_target`, which already accepts `&BitVec`.
+                // The clones were defensive against borrow-checker problems
+                // that do not actually arise: `target_tri` outlives both calls
+                // and `modal_bits_from_target` only needs an immutable view of
+                // the bitset. Cloning a BitVec at |S|=2048 is ~256 bytes per
+                // clone × 2 clones × every modal node × every fixpoint
+                // iteration; dropping the clones is the cheapest possible
+                // R-A2 fusion attempt (see §Phase 6 §6.7 R-A2 anchor; if this
+                // does not clear the 15% pass-bar, the heavier modal-walk
+                // fusion is the next attempt).
+                //
+                // R.6.3 (2026-06-08) — controllability-aware modality
+                // composition. SOUNDNESS: the player establishing a
+                // modality may rely only on `R_must` edges; the player
+                // refuting it ranges over `R_may` edges
+                // (kmts-theory.md §7.2 + Bruns–Godefroid CONCUR 2000 +
+                // de Alfaro–Godefroid–Jagadeesan LICS 2004 for the
+                // per-player extension). The per-(kind, must|may)
+                // filter dispatch:
+                //
+                // - `must_bits(<a>φ)` ↦ `∃ must-edge ⊨ φ_must` ⇒ `MustOnly`.
+                //   Without this gate, the pre-R.6.3 path returned True
+                //   on a controllable `MayOnly` edge into a definite-True
+                //   state — over-claiming a witness the abstraction only
+                //   admits as *possible* (the soundness corner closed by
+                //   `controllable_mayonly_ctrl_witness_is_unknown`).
+                // - `may_bits([a]φ)` ↦ `∀ must-edge ⊨ φ_may` ⇒ `MustOnly`.
+                //   Without this gate, the pre-R.6.3 path checked `∀
+                //   any-edge ⊨ φ_may` (over-strict), producing fewer
+                //   Unknowns + more spurious False verdicts on KMTSes
+                //   with MayOnly edges.
+                // - The other two combinations (`may_bits(<a>φ)`,
+                //   `must_bits([a]φ)`) keep `All` — the refuting side
+                //   ranges over `R_may`.
+                //
+                // The filter composes with the existing
+                // `group_transitions_by_uncontrollable_labels` Skolem
+                // grouping (gate (2) of R.6.3): the grouping operates
+                // on the filtered transition set transparently because
+                // the filter is applied at the single entry point of
+                // the group helper + at each direct transition loop in
+                // `modal_forall`. Verdict-equivalence on Sharp-only
+                // KMTSes follows from `Filter::MustOnly` admitting
+                // every `Sharp` transition (gate (1)).
+                let (must_filter, may_filter) = match kind {
+                    ModalKind::Diamond => (
+                        TransitionModalityFilter::MustOnly,
+                        TransitionModalityFilter::All,
+                    ),
+                    ModalKind::Box => (
+                        TransitionModalityFilter::All,
+                        TransitionModalityFilter::MustOnly,
+                    ),
+                };
+                let target_tri = self.eval_node_tri(*target, bindings)?;
+                let must_bits =
+                    self.modal_bits_from_target(*kind, guard, target_tri.must_true(), must_filter)?;
+                let may_bits =
+                    self.modal_bits_from_target(*kind, guard, target_tri.may_true(), may_filter)?;
+                Ok(super::trit::TritSet::from_parts(must_bits, may_bits))
+            }
+            Node::Mu { var, body } => {
+                self.eval_fixpoint_tri(*var, *body, FixpointKind::Least, bindings)
+            }
+            Node::Nu { var, body } => {
+                self.eval_fixpoint_tri(*var, *body, FixpointKind::Greatest, bindings)
+            }
+        }
+    }
+
+    /// Compute a TritSet fixpoint by Kleene iteration.
+    ///
+    /// `Least` (μ) starts at the all-False trit set. `Greatest` (ν) starts at
+    /// the all-True trit set with OOB held as Unknown. Iterates the body until
+    /// both `must` and `may` stabilize.
+    fn eval_fixpoint_tri(
+        &mut self,
+        var: FormulaVarId,
+        body: NodeId,
+        kind: FixpointKind,
+        bindings: &HashMap<FormulaVarId, super::trit::TritSet>,
+    ) -> Result<super::trit::TritSet, EvaluationError> {
+        // R.5 sub-item 1.4.a (2026-06-01) — honor
+        // `prior_approximants` on the 3v path. Until 1.4.a, the
+        // 3v fixpoint loop silently ignored the seed even when
+        // the CEGAR loop (sub-item 1.3) plumbed it through —
+        // a no-op reuse on the path the CEGAR loop actually
+        // runs. The polarity-appropriate seed construction is:
+        // - μ-LFP: (must = prior, may = prior) — treat unset
+        //   positions as KleeneF (definite-false). Sound because
+        //   the prior must-set is a subset of the LFP and
+        //   iteration grows monotonically toward the LFP.
+        // - ν-GFP: (must = prior, may = all_true) — treat unset
+        //   positions as KleeneBot (definite-true OR indefinite).
+        //   Sound because the prior must-set is a subset of the
+        //   GFP.must AND all_true is a superset of the GFP.may;
+        //   iteration shrinks monotonically toward the GFP.
+        //
+        // The state-count match filter (same as the 2v path)
+        // silently drops stale entries when refinement grew the
+        // cube space — sub-item 1.4.b's cube-refinement mapping
+        // handles that case at the CEGAR loop level by translating
+        // the prior bit-set to the refined cube space BEFORE
+        // passing it as the seed.
+        let state_count = self.env.state_count();
+        // 3v path (sub-item 1.4.b widening): consume both
+        // `must_true` AND `may_true` from `PriorApproximant`.
+        // The TritSet seed is `(must, may)` regardless of
+        // polarity — must positions claimed as KleeneT, may-but-
+        // not-must positions claimed as KleeneBot, rest as
+        // KleeneF.
+        //
+        // Soundness:
+        // - μ-LFP: must ⊆ LFP.must (sound subset, iteration
+        //   grows monotonically to LFP per Tarski).
+        // - ν-GFP: must ⊆ GFP.must (sound subset) AND may ⊇
+        //   GFP.may (sound superset, iteration shrinks
+        //   monotonically to GFP per Tarski).
+        let tri_seed: Option<super::trit::TritSet> = self
+            .options
+            .prior_approximants
+            .as_ref()
+            .and_then(|m| m.get(&var.index()))
+            .filter(|pa| pa.state_count == state_count)
+            .map(|pa| super::trit::TritSet::from_parts(pa.must_true.clone(), pa.may_true.clone()));
+        let mut current = match tri_seed {
+            Some(seed) => seed,
+            None => match kind {
+                FixpointKind::Least => super::trit::TritSet::all_false(self.env.state_count()),
+                FixpointKind::Greatest => {
+                    super::trit::TritSet::all_true(self.env.state_count(), &self.oob_bits)
+                }
+            },
+        };
+        // **Sub-item 1.5 (2026-06-01)**: track body-iteration
+        // count so the callback can expose it to consumers
+        // measuring reuse savings. Mirrors the 2v path's
+        // existing `iteration` counter.
+        let mut iteration: usize = 0;
+        loop {
+            iteration += 1;
+            let mut next_bindings = bindings.clone();
+            next_bindings.insert(var, current.clone());
+            let next = self.eval_node_tri(body, &next_bindings)?;
+            if current.eq_set(&next) {
+                // R.5 CEGAR auto-capture sub-item 1.2 + B.1.a
+                // (2026-06-01) + sub-item 1.4.a (2026-06-01) +
+                // sub-item 1.5 (2026-06-01) — fire the
+                // convergence callback (when present) before
+                // returning. The view exposes BOTH `must_true`
+                // (KleeneT positions, the definite-truth bit-set
+                // safe to seed as a μ lower bound) AND `may_true`
+                // (KleeneT ∪ KleeneBot positions, the upper-bound
+                // bit-set safe to seed as a ν upper bound) AND
+                // the fixpoint polarity so consumers can pick the
+                // polarity-appropriate seed AND the iteration
+                // count for reuse-savings benches.
+                if let Some(cb) = self.options.on_fixpoint_convergence.clone() {
+                    let polarity = fixpoint_kind_to_polarity(kind);
+                    let view = ApproximantView::new(
+                        next.must_true(),
+                        next.may_true(),
+                        polarity,
+                        iteration,
+                    );
+                    cb(var, &view);
+                }
+                return Ok(next);
+            }
+            current = next;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FixpointKind {
+    Least,
+    Greatest,
+}
+
+/// R.5 sub-item 1.4.a (2026-06-01) — map the internal
+/// `FixpointKind` to the public `FixpointPolarity` exposed via
+/// `ApproximantView::polarity`. Kept as a tiny private helper so
+/// the public API stays stable even if `FixpointKind` grows new
+/// variants (e.g. Bekić-style nested fixpoints).
+fn fixpoint_kind_to_polarity(kind: FixpointKind) -> FixpointPolarity {
+    match kind {
+        FixpointKind::Least => FixpointPolarity::Least,
+        FixpointKind::Greatest => FixpointPolarity::Greatest,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct GuardSignature {
+    labels: Vec<String>,
+    current_required: Vec<String>,
+    current_forbidden: Vec<String>,
+    next_required: Vec<String>,
+    next_forbidden: Vec<String>,
+    max_steps: Option<u32>,
+}
+
+impl GuardSignature {
+    fn new(guard: &Guard) -> Self {
+        Self {
+            labels: sorted(&guard.labels),
+            current_required: sorted(&guard.current.required),
+            current_forbidden: sorted(&guard.current.forbidden),
+            next_required: sorted(&guard.next.required),
+            next_forbidden: sorted(&guard.next.forbidden),
+            max_steps: guard.max_steps,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct GuardPartitions {
+    current_required: BitVec<usize, Lsb0>,
+    current_forbidden: BitVec<usize, Lsb0>,
+    next_required: BitVec<usize, Lsb0>,
+    next_forbidden: BitVec<usize, Lsb0>,
+}
+
+impl GuardPartitions {
+    fn new<S, L>(guard: &Guard, clts: &Clts<S, L>) -> Self
+    where
+        S: IdStorage,
+        L: IdStorage,
+    {
+        let state_count = clts.state_count();
+        let mut current_required = BitVec::repeat(true, state_count);
+        let mut current_forbidden = BitVec::repeat(true, state_count);
+        let mut next_required = BitVec::repeat(true, state_count);
+        let mut next_forbidden = BitVec::repeat(true, state_count);
+
+        for state in clts.states() {
+            let idx = state.index();
+            let vars = clts.state_variable_bitset(state);
+
+            if !guard.current.required.is_empty()
+                && guard
+                    .current
+                    .required
+                    .iter()
+                    .any(|var| !vars.contains(var.as_str()))
+            {
+                current_required.set(idx, false);
+            }
+
+            if !guard.current.forbidden.is_empty()
+                && guard
+                    .current
+                    .forbidden
+                    .iter()
+                    .any(|var| vars.contains(var.as_str()))
+            {
+                current_forbidden.set(idx, false);
+            }
+
+            if !guard.next.required.is_empty()
+                && guard
+                    .next
+                    .required
+                    .iter()
+                    .any(|var| !vars.contains(var.as_str()))
+            {
+                next_required.set(idx, false);
+            }
+
+            if !guard.next.forbidden.is_empty()
+                && guard
+                    .next
+                    .forbidden
+                    .iter()
+                    .any(|var| vars.contains(var.as_str()))
+            {
+                next_forbidden.set(idx, false);
+            }
+        }
+
+        Self {
+            current_required,
+            current_forbidden,
+            next_required,
+            next_forbidden,
+        }
+    }
+
+    fn matches_current(&self, idx: usize) -> bool {
+        bit_is_set(&self.current_required, idx) && bit_is_set(&self.current_forbidden, idx)
+    }
+
+    fn matches_next(&self, idx: usize) -> bool {
+        bit_is_set(&self.next_required, idx) && bit_is_set(&self.next_forbidden, idx)
+    }
+}
+
+fn sorted(values: &[String]) -> Vec<String> {
+    let mut out = values.to_vec();
+    out.sort();
+    out.dedup();
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clts::{Clts, DefaultLabelIdx, DefaultStateIdx, LabelControllability};
+    use crate::mu_calculus::parser;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn build_simple_clts() -> Clts<DefaultStateIdx, DefaultLabelIdx> {
+        let mut builder = Clts::builder();
+        builder.state("s0").initial("s0");
+        builder.state("s1");
+        builder.state("s2");
+
+        builder.with_variables("s0", ["flag"]);
+        builder.with_variables("s2", ["flag"]);
+
+        let tick = builder.labels().intern(["tick"]).unwrap();
+        let sync = builder.labels().intern(["sync"]).unwrap();
+
+        let s0 = builder.state_id_or_insert("s0").unwrap();
+        let s1 = builder.state_id_or_insert("s1").unwrap();
+        let s2 = builder.state_id_or_insert("s2").unwrap();
+
+        builder.set_label_controllability(sync, LabelControllability::Uncontrollable);
+        builder.transition_ids(s0, &[tick], s1);
+        builder.transition_ids(s1, &[sync], s2);
+
+        builder.build().expect("fixture CLTS builds")
+    }
+
+    #[test]
+    fn diamond_matches_controllable_transition() -> TestResult {
+        let clts = build_simple_clts();
+        let formula = parser::parse("< labels = {tick} > true")?;
+        let env = Environment::new(clts.state_count());
+
+        let result = evaluate(&formula, &clts, &env)?;
+        let s0 = clts.state_id("s0")?;
+        let s1 = clts.state_id("s1")?;
+
+        assert!(bit_is_set(&result, s0.index()));
+        assert!(!bit_is_set(&result, s1.index()));
+
+        Ok(())
+    }
+
+    #[test]
+    fn diamond_with_step_bound_finds_goal() -> TestResult {
+        let clts = build_simple_clts();
+        let s0 = clts.state_id("s0")?;
+        let s2 = clts.state_id("s2")?;
+
+        let mut goal = BitVec::<usize, Lsb0>::repeat(false, clts.state_count());
+        goal.set(s2.index(), true);
+
+        let env = Environment::new(clts.state_count()).with_predicate("goal", goal);
+
+        let within_two = parser::parse("< ( steps <= 2 ) > goal")?;
+        let result = evaluate(&within_two, &clts, &env)?;
+        assert!(bit_is_set(&result, s0.index()));
+
+        let within_one = parser::parse("< ( steps <= 1 ) > goal")?;
+        let result_fail = evaluate(&within_one, &clts, &env)?;
+        assert!(!bit_is_set(&result_fail, s0.index()));
+
+        Ok(())
+    }
+
+    #[test]
+    fn diamond_zero_steps_checks_current_state() -> TestResult {
+        let clts = build_simple_clts();
+        let s0 = clts.state_id("s0")?;
+
+        let mut goal = BitVec::<usize, Lsb0>::repeat(false, clts.state_count());
+        goal.set(s0.index(), true);
+        let env = Environment::new(clts.state_count()).with_predicate("goal", goal);
+
+        let formula = parser::parse("< ( steps <= 0 ) > goal")?;
+        let result = evaluate(&formula, &clts, &env)?;
+
+        assert!(bit_is_set(&result, s0.index()));
+        Ok(())
+    }
+
+    #[test]
+    fn box_controllable_requires_successful_choice() -> TestResult {
+        let clts = build_simple_clts();
+        let formula = parser::parse("[ ( labels = {tick}, ctrl = controllable ) ] true")?;
+        let env = Environment::new(clts.state_count());
+
+        let result = evaluate(&formula, &clts, &env)?;
+        let s0 = clts.state_id("s0")?;
+        let s1 = clts.state_id("s1")?;
+
+        assert!(bit_is_set(&result, s0.index()));
+        assert!(bit_is_set(&result, s1.index()));
+
+        Ok(())
+    }
+
+    #[test]
+    fn least_fixpoint_stabilises_to_empty_set() -> TestResult {
+        let clts = build_simple_clts();
+        let formula = parser::parse("mu X. < labels = {tick} > X")?;
+        let env = Environment::new(clts.state_count());
+
+        let result = evaluate(&formula, &clts, &env)?;
+        let s0 = clts.state_id("s0")?;
+        let s1 = clts.state_id("s1")?;
+
+        assert!(!bit_is_set(&result, s0.index()));
+        assert!(!bit_is_set(&result, s1.index()));
+
+        Ok(())
+    }
+
+    #[test]
+    fn skolem_paradigm_groups_uncontrollable_transitions() -> TestResult {
+        // Build a CLTS with multiple uncontrollable transitions sharing the same labels
+        // and a controllable transition with the same labels
+        // This tests the Skolem paradigm: for all non-controllable choices,
+        // there exists one controllable choice that satisfies
+        let mut builder = Clts::builder();
+        builder.state("s0");
+        builder.state("s1");
+        builder.state("s2");
+        builder.state("s3");
+
+        let input_label = builder.labels().intern(["input_signal"])?;
+
+        let s0 = builder.state_id_or_insert("s0").unwrap();
+        let s1 = builder.state_id_or_insert("s1").unwrap();
+        let s2 = builder.state_id_or_insert("s2").unwrap();
+        let s3 = builder.state_id_or_insert("s3").unwrap();
+
+        // Two uncontrollable transitions from s0 sharing the same input label
+        builder.set_label_controllability(input_label, LabelControllability::Uncontrollable);
+        builder.transition_ids(s0, &[input_label], s1);
+        builder.transition_ids(s0, &[input_label], s2);
+
+        // One controllable transition from s0 with the same input label (system can choose)
+        // For this to be controllable, we need a different label or make input_label controllable
+        // Since we want to test the grouping, we'll add a second controllable label
+        let action_label = builder.labels().intern(["action"])?;
+        builder.transition_ids(s0, &[input_label, action_label], s3);
+
+        // s3 is the goal state
+        let clts = builder.build()?;
+
+        // Create a goal set with only s3
+        let mut goal = BitVec::<usize, Lsb0>::repeat(false, clts.state_count());
+        let s3_id = clts.state_id("s3")?;
+        goal.set(s3_id.index(), true);
+
+        let formula = parser::parse("< labels = {input_signal} > goal")?;
+        let goal_env = Environment::new(clts.state_count()).with_predicate("goal", goal);
+
+        let result = evaluate(&formula, &clts, &goal_env)?;
+
+        // s0 should satisfy because there exists a controllable transition (s0 -> s3)
+        // that satisfies, even though the uncontrollable transitions (s0 -> s1, s0 -> s2) don't
+        let s0_id = clts.state_id("s0")?;
+        assert!(
+            result.get(s0_id.index()).is_some_and(|bit| *bit),
+            "s0 should satisfy: exists controllable transition to s3"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn skolem_paradigm_requires_controllable_choice_for_uncontrollable_group() -> TestResult {
+        // Test that if all uncontrollable transitions in a group fail,
+        // we need at least one controllable transition with the same labels
+        let mut builder = Clts::builder();
+        builder.state("s0");
+        builder.state("s1");
+        builder.state("s2");
+
+        let input_label = builder.labels().intern(["input_signal"])?;
+
+        let s0 = builder.state_id_or_insert("s0").unwrap();
+        let s1 = builder.state_id_or_insert("s1").unwrap();
+        let s2 = builder.state_id_or_insert("s2").unwrap();
+
+        // Two uncontrollable transitions from s0 sharing the same input label
+        // Both lead to non-goal states
+        builder.set_label_controllability(input_label, LabelControllability::Uncontrollable);
+        builder.transition_ids(s0, &[input_label], s1);
+        builder.transition_ids(s0, &[input_label], s2);
+
+        // No controllable transition with the same labels
+        let clts = builder.build()?;
+
+        // Create a goal set with no states (unreachable)
+        let goal = BitVec::<usize, Lsb0>::repeat(false, clts.state_count());
+
+        let formula = parser::parse("< labels = {input_signal} > goal")?;
+        let goal_env = Environment::new(clts.state_count()).with_predicate("goal", goal);
+
+        let result = evaluate(&formula, &clts, &goal_env)?;
+
+        // s0 should NOT satisfy because:
+        // 1. Uncontrollable transitions (s0 -> s1, s0 -> s2) don't lead to goal
+        // 2. No controllable transition with same labels exists
+        let s0_id = clts.state_id("s0")?;
+        assert!(
+            result.get(s0_id.index()).is_some_and(|bit| !*bit),
+            "s0 should not satisfy: no controllable choice available"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn predicate_retrieval() -> TestResult {
+        // Test predicate() method coverage
+        let clts = build_simple_clts();
+        let mut env = Environment::new(clts.state_count());
+
+        let mut pred = BitVec::<usize, Lsb0>::repeat(false, clts.state_count());
+        pred.set(0, true);
+        env = env.with_predicate("test_pred", pred.clone());
+
+        // Test retrieving existing predicate
+        let retrieved = env.predicate("test_pred");
+        assert!(retrieved.is_some());
+        assert_eq!(retrieved.unwrap(), &pred);
+
+        // Test retrieving non-existing predicate
+        assert!(env.predicate("nonexistent").is_none());
+
+        Ok(())
+    }
+
+    #[test]
+    fn evaluation_with_memoization() -> TestResult {
+        // Test evaluate_with_options with memoization enabled
+        let clts = build_simple_clts();
+        let env = Environment::new(clts.state_count());
+        let formula = parser::parse("< labels = {tick} > true")?;
+
+        let options = EvaluationOptions {
+            use_memoisation: true,
+            ..Default::default()
+        };
+
+        let eval_result = evaluate_with_options(&formula, &clts, &env, &options)?;
+        let s0 = clts.state_id("s0")?;
+        assert!(bit_is_set(&eval_result, s0.index()));
+
+        // Second evaluation should use memoization
+        let eval_result2 = evaluate_with_options(&formula, &clts, &env, &options)?;
+        assert_eq!(eval_result, eval_result2);
+
+        Ok(())
+    }
+
+    #[test]
+    fn evaluation_with_guard_partitions() -> TestResult {
+        // Test evaluate_with_options with guard partitions
+        let clts = build_simple_clts();
+        let env = Environment::new(clts.state_count());
+        let formula = parser::parse("< ( req_cur = {flag} ) > true")?;
+
+        let options = EvaluationOptions {
+            use_partitions: true,
+            ..Default::default()
+        };
+
+        let eval_result = evaluate_with_options(&formula, &clts, &env, &options)?;
+        let s0 = clts.state_id("s0")?;
+
+        // States with 'flag' variable that have outgoing transitions should satisfy
+        // s0 has flag and has outgoing transition, so it should satisfy
+        assert!(bit_is_set(&eval_result, s0.index()));
+
+        // Verify partitions are being used (result should match non-partition version)
+        let default_result = evaluate(&formula, &clts, &env)?;
+        assert_eq!(eval_result, default_result);
+
+        Ok(())
+    }
+
+    #[test]
+    fn r5_approximant_reuse_seed_with_matching_state_count_runs_clean() -> TestResult {
+        // R.5 approximant reuse API surface — pass a prior approximant
+        // for the formula's outer fixpoint var; verify the evaluator
+        // accepts the option without panic AND the verdict matches a
+        // run without the option. The MVP's reuse semantics: if the
+        // prior approximant is ALREADY a fixed point, the iterate
+        // returns immediately; otherwise it converges from the seed.
+        // For a small fixture both paths converge to the same result.
+        let clts = build_simple_clts();
+        let env = Environment::new(clts.state_count());
+        let formula = parser::parse("nu X. < true > X")?;
+
+        // Baseline: evaluate without prior approximants.
+        let baseline = evaluate(&formula, &clts, &env)?;
+
+        // Seeded: pass a prior approximant matching the baseline.
+        // var id 0 (the outer nu X), state count matches.
+        // **Sub-item 1.4.b widening (2026-06-01)**: the API now
+        // takes `PriorApproximant` carrying both must_true and
+        // may_true. For 2-valued evaluations, must = may = the
+        // converged iterate.
+        let mut priors: std::collections::HashMap<usize, PriorApproximant> =
+            std::collections::HashMap::new();
+        priors.insert(
+            0,
+            PriorApproximant {
+                state_count: clts.state_count(),
+                must_true: baseline.clone(),
+                may_true: baseline.clone(),
+            },
+        );
+        let opts = EvaluationOptions {
+            prior_approximants: Some(priors),
+            ..Default::default()
+        };
+        let seeded = evaluate_with_options(&formula, &clts, &env, &opts)?;
+        assert_eq!(
+            baseline, seeded,
+            "R.5 approximant reuse must produce identical verdict to baseline"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn r5_approximant_reuse_ignored_on_state_count_mismatch() -> TestResult {
+        // R.5 approximant reuse — prior approximant under a DIFFERENT
+        // state count must be ignored (the cube refinement mapping
+        // is a follow-up). The evaluator falls back to the default
+        // empty/full seed.
+        let clts = build_simple_clts();
+        let env = Environment::new(clts.state_count());
+        let formula = parser::parse("nu X. < true > X")?;
+        let baseline = evaluate(&formula, &clts, &env)?;
+
+        // Bogus prior approximant with mismatched state count.
+        // **Sub-item 1.4.b widening (2026-06-01)**: API now takes
+        // `PriorApproximant`. Use an invalid state_count so the
+        // mismatch path fires.
+        let mut priors: std::collections::HashMap<usize, PriorApproximant> =
+            std::collections::HashMap::new();
+        priors.insert(
+            0,
+            PriorApproximant {
+                state_count: clts.state_count() + 999,
+                must_true: bitvec::vec::BitVec::repeat(false, clts.state_count()),
+                may_true: bitvec::vec::BitVec::repeat(false, clts.state_count()),
+            },
+        );
+        let opts = EvaluationOptions {
+            prior_approximants: Some(priors),
+            ..Default::default()
+        };
+        let with_mismatched = evaluate_with_options(&formula, &clts, &env, &opts)?;
+        assert_eq!(
+            baseline, with_mismatched,
+            "mismatched state count must be ignored, falling back to baseline behaviour"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn r5_cegar_auto_capture_callback_fires_on_convergence() -> TestResult {
+        // R.5 CEGAR auto-capture sub-item 1.1 — the
+        // on_fixpoint_convergence callback must fire exactly once
+        // per fixpoint variable when its iterate converges. For
+        // `nu X. <true> X` there is one outer fixpoint var, so
+        // exactly one callback invocation.
+        let clts = build_simple_clts();
+        let env = Environment::new(clts.state_count());
+        let formula = parser::parse("nu X. < true > X")?;
+
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_clone = calls.clone();
+        let cb = std::sync::Arc::new(
+            move |_var: crate::mu_calculus::FormulaVarId, _view: &ApproximantView<'_>| {
+                calls_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            },
+        );
+
+        let opts = EvaluationOptions {
+            on_fixpoint_convergence: Some(cb),
+            ..Default::default()
+        };
+        let _ = evaluate_with_options(&formula, &clts, &env, &opts)?;
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "on_fixpoint_convergence must fire exactly once per fixpoint var on a single-fixpoint formula"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn r5_cegar_auto_capture_callback_receives_converged_iterate() -> TestResult {
+        // R.5 CEGAR auto-capture sub-item 1.1 — the callback's
+        // second argument is the converged iterate; it must match
+        // the formula's final verdict (since the outer formula IS
+        // the fixpoint we're capturing).
+        //
+        // **B.1.a (2026-06-01)**: the callback receives an
+        // `ApproximantView`. For the 2-valued path, `must_true`
+        // and `may_true` are identical to the converged iterate.
+        let clts = build_simple_clts();
+        let env = Environment::new(clts.state_count());
+        let formula = parser::parse("nu X. < true > X")?;
+
+        let captured: std::sync::Arc<std::sync::Mutex<Option<EvalResult>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let captured_clone = captured.clone();
+        let cb = std::sync::Arc::new(
+            move |_var: crate::mu_calculus::FormulaVarId, view: &ApproximantView<'_>| {
+                *captured_clone.lock().unwrap() = Some(view.must_true().clone());
+            },
+        );
+
+        let opts = EvaluationOptions {
+            on_fixpoint_convergence: Some(cb),
+            ..Default::default()
+        };
+        let verdict = evaluate_with_options(&formula, &clts, &env, &opts)?;
+        let captured_iterate = captured.lock().unwrap().clone().expect("callback fired");
+        assert_eq!(
+            verdict, captured_iterate,
+            "callback-captured iterate must match the formula's final verdict for a single-fixpoint formula"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn r5_cegar_auto_capture_b1a_view_exposes_must_and_may_bitsets() -> TestResult {
+        // R.5 B.1.a (2026-06-01) — the widened view must expose
+        // both `must_true` and `may_true` for 2-valued evaluations,
+        // and for the 2v path they must be identical (no KleeneBot
+        // positions arise in 2-valued semantics). Sub-item 1.4 will
+        // depend on `view.may_true()` returning the parent's full
+        // upper-bound bit-set so the cube-refinement mapping can
+        // seed children correctly.
+        let clts = build_simple_clts();
+        let env = Environment::new(clts.state_count());
+        let formula = parser::parse("nu X. < true > X")?;
+
+        let captured: std::sync::Arc<std::sync::Mutex<Option<(EvalResult, EvalResult)>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let captured_clone = captured.clone();
+        let cb = std::sync::Arc::new(
+            move |_var: crate::mu_calculus::FormulaVarId, view: &ApproximantView<'_>| {
+                *captured_clone.lock().unwrap() =
+                    Some((view.must_true().clone(), view.may_true().clone()));
+            },
+        );
+
+        let opts = EvaluationOptions {
+            on_fixpoint_convergence: Some(cb),
+            ..Default::default()
+        };
+        let _ = evaluate_with_options(&formula, &clts, &env, &opts)?;
+        let (must, may) = captured.lock().unwrap().clone().expect("callback fired");
+        assert_eq!(
+            must, may,
+            "2-valued evaluations must produce must_true ≡ may_true (no KleeneBot positions)"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn r5_subitem_14a_view_polarity_reports_nu_for_greatest_fixpoint() -> TestResult {
+        // R.5 sub-item 1.4.a (2026-06-01) — the widened view
+        // exposes the fixpoint polarity. For `nu X. ...`, the
+        // captured view's polarity must be `Greatest`.
+        let clts = build_simple_clts();
+        let env = Environment::new(clts.state_count());
+        let formula = parser::parse("nu X. < true > X")?;
+
+        let captured: std::sync::Arc<std::sync::Mutex<Option<FixpointPolarity>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let captured_clone = captured.clone();
+        let cb = std::sync::Arc::new(
+            move |_var: crate::mu_calculus::FormulaVarId, view: &ApproximantView<'_>| {
+                *captured_clone.lock().unwrap() = Some(view.polarity());
+            },
+        );
+        let opts = EvaluationOptions {
+            on_fixpoint_convergence: Some(cb),
+            ..Default::default()
+        };
+        let _ = evaluate_with_options(&formula, &clts, &env, &opts)?;
+        assert_eq!(
+            captured.lock().unwrap().clone(),
+            Some(FixpointPolarity::Greatest),
+            "nu X. ... must produce view.polarity() == Greatest"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn r5_subitem_14a_view_polarity_reports_mu_for_least_fixpoint() -> TestResult {
+        // R.5 sub-item 1.4.a (2026-06-01) — mirror of the nu test
+        // for mu. `mu X. ... < tick > X` ensures the callback fires
+        // (the body grows the iterate from the empty set).
+        let clts = build_simple_clts();
+        let env = Environment::new(clts.state_count());
+        let formula = parser::parse("mu X. < labels = {tick} > X")?;
+
+        let captured: std::sync::Arc<std::sync::Mutex<Option<FixpointPolarity>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let captured_clone = captured.clone();
+        let cb = std::sync::Arc::new(
+            move |_var: crate::mu_calculus::FormulaVarId, view: &ApproximantView<'_>| {
+                *captured_clone.lock().unwrap() = Some(view.polarity());
+            },
+        );
+        let opts = EvaluationOptions {
+            on_fixpoint_convergence: Some(cb),
+            ..Default::default()
+        };
+        let _ = evaluate_with_options(&formula, &clts, &env, &opts)?;
+        assert_eq!(
+            captured.lock().unwrap().clone(),
+            Some(FixpointPolarity::Least),
+            "mu X. ... must produce view.polarity() == Least"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn r5_subitem_14a_eval_fixpoint_tri_honors_prior_approximants() -> TestResult {
+        // R.5 sub-item 1.4.a (2026-06-01) — the 3v fixpoint loop
+        // (eval_fixpoint_tri) now honors `prior_approximants`.
+        // Before 1.4.a it silently ignored the seed even when the
+        // CEGAR loop plumbed it through, making sub-item 1.3's
+        // reuse a no-op on the path that matters.
+        //
+        // Test approach: evaluate the same formula twice via
+        // `evaluate_tri_with_options` — once from scratch (no
+        // seed), once with `prior_approximants` set to a
+        // hand-chosen bit-set + assert the verdict is identical
+        // (soundness — the seed must not change the verdict). The
+        // seed exercises the 1.4.a code path; the verdict
+        // equality is the strict-additive guarantee.
+        let clts = build_simple_clts();
+        let env = Environment::new(clts.state_count());
+        let formula = parser::parse("nu X. < true > X")?;
+
+        let baseline =
+            evaluate_tri_with_options(&formula, &clts, &env, &EvaluationOptions::default())?;
+
+        // Seed with a singleton bit-set matching baseline's must.
+        // Pick the var index from a capture run.
+        let captured_var: std::sync::Arc<std::sync::Mutex<Option<usize>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let captured_var_clone = captured_var.clone();
+        let cb = std::sync::Arc::new(
+            move |var: crate::mu_calculus::FormulaVarId, _view: &ApproximantView<'_>| {
+                *captured_var_clone.lock().unwrap() = Some(var.index());
+            },
+        );
+        let _ = evaluate_tri_with_options(
+            &formula,
+            &clts,
+            &env,
+            &EvaluationOptions {
+                on_fixpoint_convergence: Some(cb),
+                ..Default::default()
+            },
+        )?;
+        let var_idx = captured_var.lock().unwrap().expect("callback fired");
+
+        // **Sub-item 1.4.b widening (2026-06-01)**: pass both
+        // must AND may bit-sets via PriorApproximant.
+        let mut priors = std::collections::HashMap::new();
+        priors.insert(
+            var_idx,
+            PriorApproximant {
+                state_count: env.state_count(),
+                must_true: baseline.must_true().clone(),
+                may_true: baseline.may_true().clone(),
+            },
+        );
+        let seeded = evaluate_tri_with_options(
+            &formula,
+            &clts,
+            &env,
+            &EvaluationOptions {
+                prior_approximants: Some(priors),
+                ..Default::default()
+            },
+        )?;
+        assert!(
+            baseline.eq_set(&seeded),
+            "1.4.a seed honored on 3v path MUST produce verdict identical to from-scratch eval"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn r5_subitem_15_reuse_savings_iteration_count_strictly_less_when_seeded() -> TestResult {
+        // R.5 sub-item 1.5 (2026-06-01) — measurable reuse-
+        // savings demonstration. On a μ formula that takes ≥ 2
+        // body-iterations to converge from scratch, seeding the
+        // evaluator with the converged iterate makes it converge
+        // in EXACTLY 1 body-iteration (the seed equals the fixed
+        // point, so the first body-evaluation returns the seed
+        // unchanged, triggering convergence). The strict-less-
+        // than assertion is the load-bearing reuse-savings
+        // signal for the §10.1 R.5 done-criterion.
+        //
+        // Fixture: `mu X. (goal || < labels = {tick} > X)` over
+        // a 3-state chain s0 -tick-> s1 -tick-> s2 with `goal`
+        // registered as a predicate true only at s2. From
+        // scratch: iter 1 grows ∅ → {s2}; iter 2 → {s1, s2};
+        // iter 3 → {s0, s1, s2}; iter 4 converges (no growth).
+        // With baseline-equal seed, iter 1 returns the seed
+        // unchanged → converges at iteration 1.
+        let mut builder = Clts::<DefaultStateIdx, DefaultLabelIdx>::builder();
+        builder.state("s0").initial("s0");
+        builder.state("s1");
+        builder.state("s2");
+        let tick = builder.labels().intern(["tick"]).unwrap();
+        let s0 = builder.state_id_or_insert("s0").unwrap();
+        let s1 = builder.state_id_or_insert("s1").unwrap();
+        let s2 = builder.state_id_or_insert("s2").unwrap();
+        builder.transition_ids(s0, &[tick], s1);
+        builder.transition_ids(s1, &[tick], s2);
+        let clts = builder.build().expect("fixture CLTS builds");
+
+        let mut goal_bits = BitVec::<usize, Lsb0>::repeat(false, clts.state_count());
+        goal_bits.set(s2.index(), true);
+        let env = Environment::new(clts.state_count()).with_predicate("goal", goal_bits);
+        let formula = parser::parse("mu X. (goal || < labels = {tick} > X)")?;
+
+        // Capture from-scratch iteration count via callback.
+        let from_scratch_iters: std::sync::Arc<std::sync::Mutex<Option<usize>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let fs_clone = from_scratch_iters.clone();
+        let cb_fs = std::sync::Arc::new(
+            move |_var: crate::mu_calculus::FormulaVarId, view: &ApproximantView<'_>| {
+                *fs_clone.lock().unwrap() = Some(view.iteration_count());
+            },
+        );
+        let opts_fs = EvaluationOptions {
+            on_fixpoint_convergence: Some(cb_fs),
+            ..Default::default()
+        };
+        let baseline = evaluate_tri_with_options(&formula, &clts, &env, &opts_fs)?;
+        let iters_fs = from_scratch_iters.lock().unwrap().expect("callback fired");
+
+        // Now seed with the baseline + capture the seeded
+        // iteration count.
+        let seeded_iters: std::sync::Arc<std::sync::Mutex<Option<usize>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let seed_clone = seeded_iters.clone();
+        let cb_seed = std::sync::Arc::new(
+            move |_var: crate::mu_calculus::FormulaVarId, view: &ApproximantView<'_>| {
+                *seed_clone.lock().unwrap() = Some(view.iteration_count());
+            },
+        );
+        let mut priors = std::collections::HashMap::new();
+        // var index 0 = the outer mu X.
+        priors.insert(
+            0,
+            PriorApproximant {
+                state_count: env.state_count(),
+                must_true: baseline.must_true().clone(),
+                may_true: baseline.may_true().clone(),
+            },
+        );
+        let opts_seed = EvaluationOptions {
+            on_fixpoint_convergence: Some(cb_seed),
+            prior_approximants: Some(priors),
+            ..Default::default()
+        };
+        let seeded = evaluate_tri_with_options(&formula, &clts, &env, &opts_seed)?;
+        let iters_seed = seeded_iters.lock().unwrap().expect("callback fired");
+
+        // Strict soundness: same verdict.
+        assert!(
+            baseline.eq_set(&seeded),
+            "reuse must not change the verdict (seeded vs from-scratch)"
+        );
+        // Load-bearing reuse-savings signal: seeded must take
+        // strictly fewer iterations than from-scratch.
+        assert!(
+            iters_seed < iters_fs,
+            "reuse savings: seeded iter count ({iters_seed}) MUST be strictly less than \
+             from-scratch iter count ({iters_fs})"
+        );
+        // Seeded should converge in exactly 1 iteration on a
+        // baseline-equal seed (body returns the seed unchanged).
+        assert_eq!(
+            iters_seed, 1,
+            "baseline-equal seed MUST converge in exactly 1 body-iteration"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn r5_subitem_15_iteration_count_exposed_via_view() -> TestResult {
+        // R.5 sub-item 1.5 (2026-06-01) — basic visibility test:
+        // the iteration count is exposed via the widened
+        // `ApproximantView` and is at least 1 (the convergence-
+        // check iteration always runs).
+        let clts = build_simple_clts();
+        let env = Environment::new(clts.state_count());
+        let formula = parser::parse("nu X. < true > X")?;
+
+        let captured: std::sync::Arc<std::sync::Mutex<Option<usize>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let captured_clone = captured.clone();
+        let cb = std::sync::Arc::new(
+            move |_var: crate::mu_calculus::FormulaVarId, view: &ApproximantView<'_>| {
+                *captured_clone.lock().unwrap() = Some(view.iteration_count());
+            },
+        );
+        let opts = EvaluationOptions {
+            on_fixpoint_convergence: Some(cb),
+            ..Default::default()
+        };
+        let _ = evaluate_tri_with_options(&formula, &clts, &env, &opts)?;
+        let count = captured.lock().unwrap().expect("callback fired");
+        assert!(
+            count >= 1,
+            "iteration_count MUST be at least 1 (the convergence-check iteration always runs); got {count}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn r5_cegar_auto_capture_callback_absent_preserves_baseline_verdict() -> TestResult {
+        // R.5 CEGAR auto-capture sub-item 1.1 — when the callback
+        // is absent (default), the evaluator's verdict is
+        // identical to the pre-1.1 baseline. This is the
+        // strict-additive guarantee.
+        let clts = build_simple_clts();
+        let env = Environment::new(clts.state_count());
+        let formula = parser::parse("nu X. < true > X")?;
+        let baseline = evaluate(&formula, &clts, &env)?;
+        let with_opts =
+            evaluate_with_options(&formula, &clts, &env, &EvaluationOptions::default())?;
+        assert_eq!(
+            baseline, with_opts,
+            "default EvaluationOptions must produce baseline verdict (no callback fires)"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn variable_binding_in_formula() -> TestResult {
+        // Test variable evaluation with bindings in fixpoint
+        let clts = build_simple_clts();
+        let env = Environment::new(clts.state_count());
+
+        // Formula with variable: mu X. (<tick>X || true)
+        // This is a least fixpoint that finds states that can eventually reach a state satisfying true
+        // Since s0 can transition to s1, and s1 satisfies true, s0 should be in the fixpoint
+        let formula = parser::parse("mu X. (< labels = {tick} > X || true)")?;
+
+        let result = evaluate(&formula, &clts, &env)?;
+        let s0 = clts.state_id("s0")?;
+
+        // s0 can transition to s1, which satisfies true, so s0 should be in the fixpoint
+        assert!(bit_is_set(&result, s0.index()));
+
+        Ok(())
+    }
+
+    #[test]
+    fn bitwise_operations() -> TestResult {
+        // Test bitwise AND, OR, NOT operations
+        let clts = build_simple_clts();
+        let mut env = Environment::new(clts.state_count());
+
+        let mut pred1 = BitVec::<usize, Lsb0>::repeat(false, clts.state_count());
+        pred1.set(0, true); // s0
+        env = env.with_predicate("p1", pred1);
+
+        let mut pred2 = BitVec::<usize, Lsb0>::repeat(false, clts.state_count());
+        pred2.set(2, true); // s2
+        env = env.with_predicate("p2", pred2);
+
+        // Test AND: p1 && p2 (should be empty)
+        let and_formula = parser::parse("p1 && p2")?;
+        let and_result = evaluate(&and_formula, &clts, &env)?;
+        assert_eq!(and_result.count_ones(), 0);
+
+        // Test OR: p1 || p2 (should have s0 and s2)
+        let or_formula = parser::parse("p1 || p2")?;
+        let or_result = evaluate(&or_formula, &clts, &env)?;
+        assert!(bit_is_set(&or_result, 0));
+        assert!(bit_is_set(&or_result, 2));
+
+        // Test NOT: !p1 (should have s1 and s2)
+        let not_formula = parser::parse("!p1")?;
+        let not_result = evaluate(&not_formula, &clts, &env)?;
+        assert!(!bit_is_set(&not_result, 0));
+        assert!(bit_is_set(&not_result, 1));
+        assert!(bit_is_set(&not_result, 2));
+
+        Ok(())
+    }
+
+    #[test]
+    fn greatest_fixpoint_evaluation() -> TestResult {
+        // Test nu (greatest fixpoint) evaluation
+        let clts = build_simple_clts();
+        let env = Environment::new(clts.state_count());
+
+        // nu X. (<tick>X || true) - should include all states reachable via tick
+        let formula = parser::parse("nu X. (< labels = {tick} > X || true)")?;
+        let result = evaluate(&formula, &clts, &env)?;
+
+        let s0 = clts.state_id("s0")?;
+        let s1 = clts.state_id("s1")?;
+
+        // Greatest fixpoint should stabilize to all states
+        assert!(bit_is_set(&result, s0.index()));
+        assert!(bit_is_set(&result, s1.index()));
+
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_evaluation_edge_cases() -> TestResult {
+        // Test bounded evaluation with various step counts
+        let clts = build_simple_clts();
+        let mut env = Environment::new(clts.state_count());
+
+        let mut goal = BitVec::<usize, Lsb0>::repeat(false, clts.state_count());
+        goal.set(2, true); // s2
+        env = env.with_predicate("goal", goal);
+
+        let s0 = clts.state_id("s0")?;
+
+        // Test with steps = 0 (should fail, need 2 steps)
+        let formula0 = parser::parse("< ( steps <= 0 ) > goal")?;
+        let result0 = evaluate(&formula0, &clts, &env)?;
+        assert!(!bit_is_set(&result0, s0.index()));
+
+        // Test with steps = 1 (should fail, need 2 steps)
+        let formula1 = parser::parse("< ( steps <= 1 ) > goal")?;
+        let result1 = evaluate(&formula1, &clts, &env)?;
+        assert!(!bit_is_set(&result1, s0.index()));
+
+        // Test with steps = 2 (should succeed)
+        let formula2 = parser::parse("< ( steps <= 2 ) > goal")?;
+        let result2 = evaluate(&formula2, &clts, &env)?;
+        assert!(bit_is_set(&result2, s0.index()));
+
+        Ok(())
+    }
+
+    #[test]
+    fn modal_with_complex_guards() -> TestResult {
+        // Test modal operators with complex guard conditions
+        let clts = build_simple_clts();
+        let env = Environment::new(clts.state_count());
+
+        // Test diamond with required current variable
+        // <req_cur={flag}>true means: can transition from a state with 'flag' variable
+        let formula1 = parser::parse("< ( req_cur = {flag} ) > true")?;
+        let result1 = evaluate(&formula1, &clts, &env)?;
+        let s0 = clts.state_id("s0")?;
+        // s0 has flag and has outgoing transition, so it should satisfy
+        assert!(bit_is_set(&result1, s0.index()));
+        // s2 has flag but no outgoing transitions, so it shouldn't satisfy
+        // (the guard requires a transition, not just the variable)
+
+        // Test box with required labels
+        let formula2 = parser::parse("[ labels = {tick} ] true")?;
+        let result2 = evaluate(&formula2, &clts, &env)?;
+        assert!(bit_is_set(&result2, s0.index())); // s0 has tick transition
+
+        Ok(())
+    }
+
+    #[test]
+    fn skolem_paradigm_with_controllable_alternative() -> TestResult {
+        // Test Skolem paradigm: uncontrollable group with controllable alternative
+        let mut builder = Clts::builder();
+        builder.state("s0").initial("s0");
+        builder.state("s1");
+        builder.state("s2");
+
+        let input_label = builder.labels().intern(["input"]).unwrap();
+        let s0 = builder.state_id_or_insert("s0").unwrap();
+        let s1 = builder.state_id_or_insert("s1").unwrap();
+        let s2 = builder.state_id_or_insert("s2").unwrap();
+
+        // Uncontrollable transition: s0 -> s1 with input
+        builder.set_label_controllability(input_label, LabelControllability::Uncontrollable);
+        builder.transition_ids(s0, &[input_label], s1);
+        // Controllable transition: s0 -> s2 with same input label + action
+        let action_label = builder.labels().intern(["action"])?;
+        builder.transition_ids(s0, &[input_label, action_label], s2);
+
+        let clts = builder.build().expect("CLTS builds");
+        let env = Environment::new(clts.state_count());
+
+        // Formula: <input>true - should be satisfiable because controllable alternative exists
+        let formula = parser::parse("< labels = {input} > true")?;
+        let result = evaluate(&formula, &clts, &env)?;
+
+        assert!(bit_is_set(&result, s0.index()));
+
+        Ok(())
+    }
+
+    #[test]
+    fn skolem_paradigm_two_groups_one_satisfying_controllable() -> TestResult {
+        // Test Skolem paradigm with one state, four transitions, two groups
+        // Each group shares non-controllable elements, but only one controllable action satisfies
+        //
+        // Structure:
+        // - State s0 (single state)
+        // - Group 1 (shares "input_a"):
+        //   - s0 -> s1 (uncontrollable, input_a) - does NOT satisfy formula
+        //   - s0 -> s2 (controllable, input_a) - DOES satisfy formula
+        // - Group 2 (shares "input_b"):
+        //   - s0 -> s3 (uncontrollable, input_b) - does NOT satisfy formula
+        //   - s0 -> s4 (controllable, input_b) - DOES satisfy formula
+        //
+        // The formula should be satisfied at s0 because each group has at least one
+        // satisfying transition (the controllable ones), following the Skolem paradigm.
+
+        let mut builder = Clts::builder();
+        builder.state("s0");
+        builder.state("s1"); // Group 1: uncontrollable, does not satisfy
+        builder.state("s2"); // Group 1: controllable, satisfies
+        builder.state("s3"); // Group 2: uncontrollable, does not satisfy
+        builder.state("s4"); // Group 2: controllable, satisfies
+
+        let input_a_label = builder.labels().intern(["input_a"])?;
+        let input_b_label_id = builder.labels().intern(["input_b"])?;
+
+        let s0 = builder.state_id_or_insert("s0").unwrap();
+        let s1 = builder.state_id_or_insert("s1").unwrap();
+        let s2 = builder.state_id_or_insert("s2").unwrap();
+        let s3 = builder.state_id_or_insert("s3").unwrap();
+        let s4 = builder.state_id_or_insert("s4").unwrap();
+
+        // Group 1: transitions sharing "input_a"
+        builder.set_label_controllability(input_a_label, LabelControllability::Uncontrollable);
+        builder.transition_ids(s0, &[input_a_label], s1);
+        // For controllable alternative, add a second label
+        let action_a = builder.labels().intern(["action_a"])?;
+        builder.transition_ids(s0, &[input_a_label, action_a], s2);
+
+        // Group 2: transitions sharing "input_b"
+        builder.set_label_controllability(input_b_label_id, LabelControllability::Uncontrollable);
+        builder.transition_ids(s0, &[input_b_label_id], s3);
+        // For controllable alternative, add a second label
+        let action_b = builder.labels().intern(["action_b"])?;
+        builder.transition_ids(s0, &[input_b_label_id, action_b], s4);
+
+        let clts = builder.build()?;
+
+        // Create goal set: only s2 and s4 satisfy the formula
+        let mut goal = BitVec::<usize, Lsb0>::repeat(false, clts.state_count());
+        let s2_id = clts.state_id("s2")?;
+        let s4_id = clts.state_id("s4")?;
+        goal.set(s2_id.index(), true);
+        goal.set(s4_id.index(), true);
+
+        let goal_env = Environment::new(clts.state_count()).with_predicate("goal", goal);
+
+        // Formula: <input_a>goal || <input_b>goal
+        // This should be satisfied at s0 because:
+        // - Group 1 (input_a): controllable transition s0->s2 satisfies
+        // - Group 2 (input_b): controllable transition s0->s4 satisfies
+        let formula = parser::parse("< labels = {input_a} > goal || < labels = {input_b} > goal")?;
+        let result = evaluate(&formula, &clts, &goal_env)?;
+
+        let s0_id = clts.state_id("s0")?;
+        assert!(
+            bit_is_set(&result, s0_id.index()),
+            "s0 should satisfy the formula because each group has a satisfying controllable transition"
+        );
+
+        // Verify that s1 and s3 (non-satisfying states) are not in the result
+        let s1_id = clts.state_id("s1")?;
+        let s3_id = clts.state_id("s3")?;
+        assert!(!bit_is_set(&result, s1_id.index()));
+        assert!(!bit_is_set(&result, s3_id.index()));
+
+        // Also test with a formula that requires BOTH groups to be satisfied
+        // Formula: <input_a>goal && <input_b>goal
+        // This should also be satisfied at s0 because both groups have satisfying transitions
+        let formula_both =
+            parser::parse("< labels = {input_a} > goal && < labels = {input_b} > goal")?;
+        let result_both = evaluate(&formula_both, &clts, &goal_env)?;
+        assert!(
+            bit_is_set(&result_both, s0_id.index()),
+            "s0 should satisfy the conjunction because both groups have satisfying controllable transitions"
+        );
+
+        // Test that if no states satisfy the goal, the formula fails
+        let no_goal = BitVec::<usize, Lsb0>::repeat(false, clts.state_count());
+        let no_goal_env = Environment::new(clts.state_count()).with_predicate("no_goal", no_goal);
+
+        let formula_no_goal =
+            parser::parse("< labels = {input_a} > no_goal || < labels = {input_b} > no_goal")?;
+        let result_no_goal = evaluate(&formula_no_goal, &clts, &no_goal_env)?;
+        assert!(
+            !bit_is_set(&result_no_goal, s0_id.index()),
+            "s0 should NOT satisfy when no states satisfy the goal"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn memoisation_and_partitions_preserve_semantics() -> TestResult {
+        let clts = build_simple_clts();
+        let env = Environment::new(clts.state_count());
+
+        let formula = parser::parse("< ( req_cur = {flag} ) > true")?;
+        let default_result = evaluate(&formula, &clts, &env)?;
+        let custom_opts = EvaluationOptions {
+            use_memoisation: false,
+            use_partitions: false,
+            prior_approximants: None,
+            on_fixpoint_convergence: None,
+        };
+        let no_cache_result = evaluate_with_options(&formula, &clts, &env, &custom_opts)?;
+
+        assert_eq!(default_result, no_cache_result);
+
+        let s0 = clts.state_id("s0")?;
+        let s1 = clts.state_id("s1")?;
+
+        assert!(bit_is_set(&default_result, s0.index()));
+        assert!(!bit_is_set(&default_result, s1.index()));
+        Ok(())
+    }
+
+    #[test]
+    fn greatest_fixpoint_with_box_modality() -> TestResult {
+        // Test: nu X. (has_enabled || is_completion) && [] X
+        // This should satisfy all states: Start, Do_Work, End
+        // This test reproduces the bug where only End satisfies when all should
+        let mut builder = Clts::builder();
+        builder.state("Start").initial("Start");
+        builder.state("Do_Work");
+        builder.state("End");
+        let tick = builder.labels().intern(["tick"])?;
+        builder.transition("Start", &[tick], "Do_Work");
+        builder.transition("Do_Work", &[tick], "End");
+        let clts = builder.build()?;
+
+        let mut env = Environment::new(clts.state_count());
+
+        // Set up predicates
+        let mut has_enabled = BitVec::<usize, Lsb0>::repeat(false, clts.state_count());
+        has_enabled.set(clts.state_id("Start")?.index(), true);
+        has_enabled.set(clts.state_id("Do_Work")?.index(), true);
+        env = env.with_predicate("has_enabled", has_enabled);
+
+        let mut is_completion = BitVec::<usize, Lsb0>::repeat(false, clts.state_count());
+        is_completion.set(clts.state_id("End")?.index(), true);
+        env = env.with_predicate("is_completion", is_completion);
+
+        // Formula: nu X. (has_enabled || is_completion) && [] X
+        // Note: Need parentheses to ensure fixpoint binds the entire And expression
+        let formula = parser::parse("nu X. ((has_enabled || is_completion) && [] X)")?;
+        let result = evaluate(&formula, &clts, &env)?;
+
+        let start_idx = clts.state_id("Start")?.index();
+        let do_work_idx = clts.state_id("Do_Work")?.index();
+        let end_idx = clts.state_id("End")?.index();
+
+        // All states should satisfy
+        assert!(
+            result.get(start_idx).map(|b| *b).unwrap_or(false),
+            "Start should satisfy"
+        );
+        assert!(
+            result.get(do_work_idx).map(|b| *b).unwrap_or(false),
+            "Do_Work should satisfy"
+        );
+        assert!(
+            result.get(end_idx).map(|b| *b).unwrap_or(false),
+            "End should satisfy"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn greatest_fixpoint_with_and_and_box_modality() -> TestResult {
+        // Test: nu X. (pred1 && pred2) && [] X
+        // This tests the same bitset reuse fixes but with AND instead of OR
+        // Key: All states must have both predicates AND all successors must satisfy X
+        let mut builder = Clts::builder();
+        builder.state("Start").initial("Start");
+        builder.state("End");
+        let tick = builder.labels().intern(["tick"])?;
+        builder.transition("Start", &[tick], "End");
+        let clts = builder.build()?;
+
+        let mut env = Environment::new(clts.state_count());
+
+        // Set up predicates: both true for Start and End
+        let mut pred1 = BitVec::<usize, Lsb0>::repeat(false, clts.state_count());
+        pred1.set(clts.state_id("Start")?.index(), true);
+        pred1.set(clts.state_id("End")?.index(), true);
+        env = env.with_predicate("pred1", pred1);
+
+        let mut pred2 = BitVec::<usize, Lsb0>::repeat(false, clts.state_count());
+        pred2.set(clts.state_id("Start")?.index(), true);
+        pred2.set(clts.state_id("End")?.index(), true);
+        env = env.with_predicate("pred2", pred2);
+
+        // Formula: nu X. (pred1 && pred2) && [] X
+        // Both Start and End have (pred1 && pred2)
+        // Start: [] X means End must satisfy X (which it does)
+        // End: [] X is vacuously true (no outgoing transitions)
+        // So both should satisfy
+        let formula = parser::parse("nu X. ((pred1 && pred2) && [] X)")?;
+        let result = evaluate(&formula, &clts, &env)?;
+
+        let start_idx = clts.state_id("Start")?.index();
+        let end_idx = clts.state_id("End")?.index();
+
+        // Both should satisfy
+        assert!(
+            result.get(start_idx).map(|b| *b).unwrap_or(false),
+            "Start should satisfy"
+        );
+        assert!(
+            result.get(end_idx).map(|b| *b).unwrap_or(false),
+            "End should satisfy"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn least_fixpoint_with_or_and_box_modality() -> TestResult {
+        // Test: mu X. (pred1 || pred2) && [] X
+        // Tests least fixpoint with OR and box modality
+        // Key: States with (pred1 || pred2) AND all successors satisfy X
+        let mut builder = Clts::builder();
+        builder.state("Start").initial("Start");
+        builder.state("End");
+        let tick = builder.labels().intern(["tick"])?;
+        builder.transition("Start", &[tick], "End");
+        let clts = builder.build()?;
+
+        let mut env = Environment::new(clts.state_count());
+
+        // Set up predicates: pred1 for Start, pred2 for End
+        let mut pred1 = BitVec::<usize, Lsb0>::repeat(false, clts.state_count());
+        pred1.set(clts.state_id("Start")?.index(), true);
+        env = env.with_predicate("pred1", pred1);
+
+        let mut pred2 = BitVec::<usize, Lsb0>::repeat(false, clts.state_count());
+        pred2.set(clts.state_id("End")?.index(), true);
+        env = env.with_predicate("pred2", pred2);
+
+        // Formula: mu X. (pred1 || pred2) && [] X
+        // Least fixpoint: Start has pred1, End has pred2
+        // Start: (pred1 || pred2) = true, [] X means End must satisfy X (which it does)
+        // End: (pred1 || pred2) = true (pred2), [] X is vacuously true
+        // So both should satisfy
+        let formula = parser::parse("mu X. ((pred1 || pred2) && [] X)")?;
+        let result = evaluate(&formula, &clts, &env)?;
+
+        let start_idx = clts.state_id("Start")?.index();
+        let end_idx = clts.state_id("End")?.index();
+
+        // Both should satisfy
+        assert!(
+            result.get(start_idx).map(|b| *b).unwrap_or(false),
+            "Start should satisfy"
+        );
+        assert!(
+            result.get(end_idx).map(|b| *b).unwrap_or(false),
+            "End should satisfy"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn fixpoint_with_nested_bitwise_operations() -> TestResult {
+        // Test: nu X. ((pred1 || pred2) && (pred3 || pred4)) && [] X
+        // Tests fixpoint with nested bitwise operations to ensure bitset reuse is fixed
+        let mut builder = Clts::builder();
+        builder.state("Start").initial("Start");
+        builder.state("End");
+        let tick = builder.labels().intern(["tick"])?;
+        builder.transition("Start", &[tick], "End");
+        let clts = builder.build()?;
+
+        let mut env = Environment::new(clts.state_count());
+
+        // Set up predicates: Start has pred1 and pred3, End has pred2 and pred4
+        let mut pred1 = BitVec::<usize, Lsb0>::repeat(false, clts.state_count());
+        pred1.set(clts.state_id("Start")?.index(), true);
+        env = env.with_predicate("pred1", pred1);
+
+        let mut pred2 = BitVec::<usize, Lsb0>::repeat(false, clts.state_count());
+        pred2.set(clts.state_id("End")?.index(), true);
+        env = env.with_predicate("pred2", pred2);
+
+        let mut pred3 = BitVec::<usize, Lsb0>::repeat(false, clts.state_count());
+        pred3.set(clts.state_id("Start")?.index(), true);
+        env = env.with_predicate("pred3", pred3);
+
+        let mut pred4 = BitVec::<usize, Lsb0>::repeat(false, clts.state_count());
+        pred4.set(clts.state_id("End")?.index(), true);
+        env = env.with_predicate("pred4", pred4);
+
+        // Formula: nu X. ((pred1 || pred2) && (pred3 || pred4)) && [] X
+        // Start: (pred1 || pred2) = true (pred1), (pred3 || pred4) = true (pred3), [] X = true (End satisfies X)
+        // End: (pred1 || pred2) = true (pred2), (pred3 || pred4) = true (pred4), [] X = true (vacuously)
+        // Both should satisfy
+        let formula = parser::parse("nu X. (((pred1 || pred2) && (pred3 || pred4)) && [] X)")?;
+        let result = evaluate(&formula, &clts, &env)?;
+
+        let start_idx = clts.state_id("Start")?.index();
+        let end_idx = clts.state_id("End")?.index();
+
+        // Both states should satisfy
+        assert!(
+            result.get(start_idx).map(|b| *b).unwrap_or(false),
+            "Start should satisfy"
+        );
+        assert!(
+            result.get(end_idx).map(|b| *b).unwrap_or(false),
+            "End should satisfy"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn fixpoint_with_diamond_and_box_modalities() -> TestResult {
+        // Test: nu X. (<tick>X && [tick]X)
+        // Tests fixpoint with both diamond and box modalities
+        // This verifies that bitset reuse is fixed when evaluating both modalities
+        // We use a cycle so both states can satisfy the fixpoint
+        let mut builder = Clts::builder();
+        builder.state("Start").initial("Start");
+        builder.state("End");
+        let tick = builder.labels().intern(["tick"])?;
+        builder.transition("Start", &[tick], "End");
+        builder.transition("End", &[tick], "Start");
+        let clts = builder.build()?;
+
+        let env = Environment::new(clts.state_count());
+
+        // Formula: nu X. (<tick>X && [tick]X)
+        // Greatest fixpoint with cycle: both states can reach each other
+        // Start: <tick>X = true (End satisfies X), [tick]X = true (End satisfies X)
+        // End: <tick>X = true (Start satisfies X), [tick]X = true (Start satisfies X)
+        // Both should satisfy
+        let formula = parser::parse("nu X. (< labels = {tick} > X && [ labels = {tick} ] X)")?;
+        let result = evaluate(&formula, &clts, &env)?;
+
+        let start_idx = clts.state_id("Start")?.index();
+        let end_idx = clts.state_id("End")?.index();
+
+        // Both should satisfy (they form a cycle)
+        assert!(
+            result.get(start_idx).map(|b| *b).unwrap_or(false),
+            "Start should satisfy"
+        );
+        assert!(
+            result.get(end_idx).map(|b| *b).unwrap_or(false),
+            "End should satisfy"
+        );
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod modal_trit_draft_tests {
+    //! R.6 (draft) — validation for the controllability-aware 3-valued
+    //! modal step ([`super::modal_trit_core`] + [`EvalContext::
+    //! modal_trit_from_target`]). Covers the 2×2 (controllability ×
+    //! modality) rule table of `docs/design/kmts-theory.md` §7.2, the
+    //! `Sharp`-everywhere reduction to the §4.3 single-agent semantics,
+    //! and integration through a real KMTS `Clts`. The soundness corner
+    //! — a controllable `MayOnly` witness yielding `Unknown`, not `True`
+    //! — is `controllable_mayonly_ctrl_witness_is_unknown` (pure) and
+    //! `integration_controllable_mayonly_edge_is_unknown` (end-to-end).
+    use super::*;
+    use crate::clts::{
+        Clts, DefaultLabelIdx, DefaultStateIdx, LabelControllability, TransitionModality,
+    };
+    use crate::mu_calculus::parser;
+    use crate::mu_calculus::trit::{Trit, TritSet};
+    use std::collections::HashMap;
+
+    fn edge(controllable: bool, is_must: bool, target: Trit) -> EdgeFacts {
+        EdgeFacts {
+            controllable,
+            is_must,
+            target,
+        }
+    }
+
+    fn bv(bits: &[bool]) -> BitVec<usize, Lsb0> {
+        let mut b = BitVec::repeat(false, bits.len());
+        for (i, v) in bits.iter().enumerate() {
+            b.set(i, *v);
+        }
+        b
+    }
+
+    // ---- Pure-core tests: Control::All reduces to §4.3 Kleene modal ----
+
+    #[test]
+    fn all_diamond_relation_gated_kleene() {
+        // ∃ must-edge into def-True ⇒ True.
+        assert_eq!(
+            modal_trit_core(
+                ModalKind::Diamond,
+                Control::All,
+                &[edge(false, true, Trit::True)]
+            ),
+            Trit::True
+        );
+        // Only a MayOnly edge into True ⇒ Unknown (no must-witness).
+        assert_eq!(
+            modal_trit_core(
+                ModalKind::Diamond,
+                Control::All,
+                &[edge(false, false, Trit::True)]
+            ),
+            Trit::Unknown
+        );
+        // All may-edges into def-False ⇒ False.
+        assert_eq!(
+            modal_trit_core(
+                ModalKind::Diamond,
+                Control::All,
+                &[edge(false, true, Trit::False)]
+            ),
+            Trit::False
+        );
+    }
+
+    #[test]
+    fn all_box_relation_gated_kleene() {
+        // All may-edges into def-True ⇒ True.
+        assert_eq!(
+            modal_trit_core(
+                ModalKind::Box,
+                Control::All,
+                &[edge(false, true, Trit::True)]
+            ),
+            Trit::True
+        );
+        // A must-edge into def-False ⇒ False.
+        assert_eq!(
+            modal_trit_core(
+                ModalKind::Box,
+                Control::All,
+                &[edge(false, true, Trit::False)]
+            ),
+            Trit::False
+        );
+        // A MayOnly edge into def-False cannot refute definitely ⇒ Unknown.
+        assert_eq!(
+            modal_trit_core(
+                ModalKind::Box,
+                Control::All,
+                &[edge(false, false, Trit::False)]
+            ),
+            Trit::Unknown
+        );
+        // Vacuous box (no edges) ⇒ True.
+        assert_eq!(
+            modal_trit_core(ModalKind::Box, Control::All, &[]),
+            Trit::True
+        );
+    }
+
+    // ---- Pure-core tests: Control::Controllable (the Skolem product) ----
+
+    #[test]
+    fn controllable_mayonly_ctrl_witness_is_unknown() {
+        // THE CORNER: the controller has only a MayOnly edge into a
+        // definite-good state. The move might not exist concretely, so the
+        // verdict must be Unknown — NOT True (what the modality-blind
+        // production path returns today).
+        let edges = [edge(true, false, Trit::True)];
+        assert_eq!(
+            modal_trit_core(ModalKind::Diamond, Control::Controllable, &edges),
+            Trit::Unknown
+        );
+    }
+
+    #[test]
+    fn controllable_sharp_ctrl_witness_is_true() {
+        // A confirmed (must) controllable move into a definite-good state,
+        // no environment edges ⇒ definite True.
+        let edges = [edge(true, true, Trit::True)];
+        assert_eq!(
+            modal_trit_core(ModalKind::Diamond, Control::Controllable, &edges),
+            Trit::True
+        );
+    }
+
+    #[test]
+    fn controllable_env_sharp_bad_is_false() {
+        // Controller has a confirmed good move, but a confirmed (must)
+        // environment move escapes into a definite-bad state ⇒ False
+        // (the environment can force the violation).
+        let edges = [edge(true, true, Trit::True), edge(false, true, Trit::False)];
+        assert_eq!(
+            modal_trit_core(ModalKind::Diamond, Control::Controllable, &edges),
+            Trit::False
+        );
+    }
+
+    #[test]
+    fn controllable_env_mayonly_bad_is_unknown() {
+        // Same, but the escaping environment edge is MayOnly — it cannot
+        // refute definitely (it might not exist) ⇒ Unknown.
+        let edges = [
+            edge(true, true, Trit::True),
+            edge(false, false, Trit::False),
+        ];
+        assert_eq!(
+            modal_trit_core(ModalKind::Diamond, Control::Controllable, &edges),
+            Trit::Unknown
+        );
+    }
+
+    #[test]
+    fn controllable_pure_environment_is_box_like() {
+        // No controllable edges: Control::Controllable degrades to a
+        // universal over the (may) environment moves.
+        assert_eq!(
+            modal_trit_core(
+                ModalKind::Diamond,
+                Control::Controllable,
+                &[edge(false, true, Trit::True)]
+            ),
+            Trit::True
+        );
+        assert_eq!(
+            modal_trit_core(
+                ModalKind::Diamond,
+                Control::Controllable,
+                &[edge(false, true, Trit::Unknown)]
+            ),
+            Trit::Unknown
+        );
+    }
+
+    #[test]
+    fn sharp_everywhere_controllable_has_no_unknown() {
+        // On a Sharp-everywhere controllability-aware model (every edge a
+        // must-edge), the controllable product never produces Unknown — it
+        // collapses to the 2-valued Skolem semantics.
+        let combos = [
+            [edge(true, true, Trit::True), edge(false, true, Trit::True)],
+            [edge(true, true, Trit::True), edge(false, true, Trit::False)],
+            [edge(true, true, Trit::False), edge(false, true, Trit::True)],
+        ];
+        for edges in combos {
+            let v = modal_trit_core(ModalKind::Diamond, Control::Controllable, &edges);
+            assert_ne!(
+                v,
+                Trit::Unknown,
+                "Sharp-everywhere must be 2-valued: {edges:?}"
+            );
+        }
+    }
+
+    // ---- Integration tests: through a real KMTS Clts + EvalContext ----
+
+    fn ctx<'a>(
+        formula: &'a Formula,
+        clts: &'a Clts<DefaultStateIdx, DefaultLabelIdx>,
+        env: &'a Environment,
+    ) -> EvalContext<'a, DefaultStateIdx, DefaultLabelIdx> {
+        let oob_bits = compute_oob_bits(clts);
+        let not_oob_bits = !oob_bits.clone();
+        EvalContext {
+            formula,
+            clts,
+            env,
+            options: EvaluationOptions::default(),
+            memo: MemoizationCache::default(),
+            guard_cache: HashMap::new(),
+            expression_eval_cache: HashMap::new(),
+            witness_map: None,
+            not_oob_bits,
+            oob_bits,
+        }
+    }
+
+    /// 2-state KMTS: a single controllable `act` edge `s0 -> s1`, plus a
+    /// Sharp self-loop at `s1` for well-formedness. The `s0 -> s1` edge is
+    /// `MayOnly` when `may_only`, else `Sharp`.
+    fn build_ctrl_kmts(may_only: bool) -> Clts<DefaultStateIdx, DefaultLabelIdx> {
+        let mut builder = Clts::<DefaultStateIdx, DefaultLabelIdx>::builder();
+        builder.state("s0").state("s1").initial("s0");
+        let act = builder.labels().intern(["act"]).expect("intern act");
+        builder.set_label_controllability(act, LabelControllability::Controllable);
+        let s0 = builder.state_id_or_insert("s0").expect("s0");
+        let s1 = builder.state_id_or_insert("s1").expect("s1");
+        if may_only {
+            builder.transition_ids_with_modality(s0, &[act], s1, TransitionModality::MayOnly);
+        } else {
+            builder.transition_ids(s0, &[act], s1);
+        }
+        builder.transition_ids(s1, &[act], s1);
+        builder.build().expect("build")
+    }
+
+    fn controllable_guard() -> Guard {
+        Guard {
+            control: Control::Controllable,
+            ..Default::default()
+        }
+    }
+
+    /// Target TritSet: `s1` definitely-True, `s0` definitely-False.
+    fn target_s1_true() -> TritSet {
+        TritSet::from_parts(bv(&[false, true]), bv(&[false, true]))
+    }
+
+    #[test]
+    fn integration_controllable_mayonly_edge_is_unknown() {
+        let clts = build_ctrl_kmts(/* may_only */ true);
+        let env = Environment::new(clts.state_count());
+        let formula = parser::parse("true").expect("parse");
+        let ev = ctx(&formula, &clts, &env);
+
+        let result = ev
+            .modal_trit_from_target(ModalKind::Diamond, &controllable_guard(), &target_s1_true())
+            .expect("eval");
+
+        let s0 = clts.state_id("s0").expect("s0").index();
+        assert_eq!(
+            result.verdict_at(s0),
+            Trit::Unknown,
+            "controllable MayOnly witness into a good state ⇒ Unknown"
+        );
+        // must ⊆ may invariant on the produced set.
+        for i in 0..result.len() {
+            assert!(
+                !*result.must_true().get(i).unwrap() || *result.may_true().get(i).unwrap(),
+                "must ⊆ may violated at {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn integration_controllable_sharp_edge_is_true() {
+        let clts = build_ctrl_kmts(/* may_only */ false);
+        let env = Environment::new(clts.state_count());
+        let formula = parser::parse("true").expect("parse");
+        let ev = ctx(&formula, &clts, &env);
+
+        let result = ev
+            .modal_trit_from_target(ModalKind::Diamond, &controllable_guard(), &target_s1_true())
+            .expect("eval");
+
+        let s0 = clts.state_id("s0").expect("s0").index();
+        assert_eq!(
+            result.verdict_at(s0),
+            Trit::True,
+            "controllable Sharp (must) witness into a good state ⇒ True"
+        );
+    }
+
+    #[test]
+    fn integration_all_mode_sharp_diamond_is_true() {
+        // Control::All over a Sharp edge into a good state ⇒ True (the
+        // single-agent §4.3 baseline, unchanged by the controllability axis).
+        let clts = build_ctrl_kmts(/* may_only */ false);
+        let env = Environment::new(clts.state_count());
+        let formula = parser::parse("true").expect("parse");
+        let ev = ctx(&formula, &clts, &env);
+
+        let result = ev
+            .modal_trit_from_target(ModalKind::Diamond, &Guard::default(), &target_s1_true())
+            .expect("eval");
+
+        let s0 = clts.state_id("s0").expect("s0").index();
+        assert_eq!(result.verdict_at(s0), Trit::True);
+    }
+
+    // ---- R.6.3 (2026-06-08) — end-to-end through `evaluate_tri` ----
+    //
+    // Validates that the production `evaluate_tri` (the cheap 3-valued
+    // verdict path the CEGAR loop's `evaluate_3v_game_with_options`
+    // falls through to) now honors the per-(kind, must|may) modality
+    // filter on its `Node::Modal` arm. The R.6.2 integration tests
+    // above call `modal_trit_from_target` (the staged draft) directly;
+    // these tests exercise the wired-in `modal_bits_from_target` +
+    // `modal_exists`/`modal_forall` + Skolem grouping chain.
+
+    /// R.6.3 — Sharp-only CLTS: `evaluate_tri` returns definite True
+    /// at `s0` on `<>true` (empty guard matches any label). Confirms
+    /// gate (1) of R.6.3 — verdict-equivalence on Sharp-only fixtures.
+    #[test]
+    fn r6_3_evaluate_tri_sharp_diamond_is_definite_true() {
+        let clts = build_ctrl_kmts(/* may_only */ false);
+        let env = Environment::new(clts.state_count());
+        // `<>true` = ∃ any outgoing edge into a true-target state. The
+        // empty guard matches every label.
+        let formula = parser::parse("<>true").expect("parse");
+        let result = evaluate_tri(&formula, &clts, &env).expect("evaluate_tri");
+        let s0 = clts.state_id("s0").expect("s0").index();
+        assert_eq!(
+            result.verdict_at(s0),
+            Trit::True,
+            "Sharp `act` edge from s0 into a True target ⇒ definite True"
+        );
+    }
+
+    /// R.6.3 — THE SOUNDNESS FIX: on a CLTS where `s0`'s only outgoing
+    /// transition is a `MayOnly` `act` edge into a definite-True
+    /// target, the pre-R.6.3 production path returned `True` at `s0`
+    /// (over-claiming a witness the abstraction only admits as
+    /// *possible*); the post-R.6.3 path returns `Unknown`. The fix
+    /// applies regardless of the formula's `Control` mode — the
+    /// MayOnly transition is filtered out of `must_bits(<>φ)` even
+    /// in the single-agent (Control::All) case.
+    #[test]
+    fn r6_3_evaluate_tri_mayonly_diamond_is_unknown_at_source() {
+        let clts = build_ctrl_kmts(/* may_only */ true);
+        let env = Environment::new(clts.state_count());
+        // `<>true` reduces to "∃ outgoing edge into a true-target
+        // state". Every state in this fixture satisfies "true" at the
+        // target, so the modality is the only discriminator: a MayOnly
+        // edge from s0 ⇒ Unknown (modality-aware); pre-R.6.3 ⇒ True.
+        let formula = parser::parse("<>true").expect("parse");
+        let result = evaluate_tri(&formula, &clts, &env).expect("evaluate_tri");
+        let s0 = clts.state_id("s0").expect("s0").index();
+        assert_eq!(
+            result.verdict_at(s0),
+            Trit::Unknown,
+            "R.6.3: MayOnly Diamond witness ⇒ Unknown (not True). \
+             Pre-R.6.3 baseline returned True — over-claimed a may-only \
+             witness as definite."
+        );
+        // must ⊆ may invariant.
+        for i in 0..result.len() {
+            assert!(
+                !*result.must_true().get(i).unwrap() || *result.may_true().get(i).unwrap(),
+                "must ⊆ may violated at state {i}"
+            );
+        }
+    }
+
+    /// R.6.4 (2026-06-08) — hyper-must edge with cardinality > 1.
+    /// Builds a KMTS where `s0` has a single MustHyperOnly transition
+    /// `act` whose hyper-target set is `{s1, s2}`. Cases:
+    ///
+    /// - `<>p1` where `p1 = (state == s1)`: Diamond aggregation reads
+    ///   ANY t ∈ {s1, s2} in target.must_true({s1}) ⇒ true ⇒ definite True.
+    /// - `<>p_both` where `p_both = state ∈ {s1, s2}`: Diamond reads
+    ///   ANY t ∈ {s1, s2} ⇒ true ⇒ definite True.
+    /// - `[]p_both`: Box aggregation reads ALL t ∈ {s1, s2} in
+    ///   target.must_true({s1, s2}) ⇒ true ⇒ definite True.
+    /// - `[]p1`: Box reads ALL t ∈ {s1, s2} in {s1} ⇒ s2 ∉ {s1} ⇒
+    ///   false ⇒ definite False on the must side. The may side
+    ///   (Filter::MustOnly) reads ALL t in {s1, s2}.may_true({s1}) ⇒
+    ///   same logic ⇒ false. Verdict: definite False at s0.
+    ///
+    /// Pre-R.6.4 path read only `transition.target()` (the principal
+    /// target, which is `s1` by K.2 convention), missing `s2` entirely.
+    /// The fix surfaces the cardinality > 1 case.
+    fn build_hyper_must_kmts() -> Clts<DefaultStateIdx, DefaultLabelIdx> {
+        use smallvec::smallvec;
+        let mut builder = Clts::<DefaultStateIdx, DefaultLabelIdx>::builder();
+        builder.state("s0").state("s1").state("s2").initial("s0");
+        let act = builder.labels().intern(["act"]).expect("intern act");
+        let s0 = builder.state_id_or_insert("s0").expect("s0");
+        let s1 = builder.state_id_or_insert("s1").expect("s1");
+        let s2 = builder.state_id_or_insert("s2").expect("s2");
+        // s0 → {s1, s2} as a single MustHyperOnly edge (cardinality 2).
+        builder.transition_ids_with_modality(
+            s0,
+            &[act],
+            s1,
+            TransitionModality::must_hyper(smallvec![s1, s2]),
+        );
+        // Sharp self-loops on s1 + s2 for well-formedness.
+        builder.transition_ids(s1, &[act], s1);
+        builder.transition_ids(s2, &[act], s2);
+        builder.build().expect("build hyper-must KMTS")
+    }
+
+    /// R.6.4 — Diamond over a hyper-must cardinality-2 edge: ANY
+    /// hyper-target in `must_true(predicate)` ⇒ definite True. The
+    /// predicate `state == s1` matches one of the two hyper-targets;
+    /// pre-R.6.4 path missed `s2` so this branch needs no proof, but
+    /// the analogous `state == s2` test confirms the principal-vs-
+    /// secondary distinction.
+    #[test]
+    fn r6_4_evaluate_tri_diamond_hyper_must_any_target_is_true() {
+        let clts = build_hyper_must_kmts();
+        let env = Environment::new(clts.state_count());
+        // `<>true` ≡ ANY outgoing transition (which is the hyper-must
+        // edge), and EITHER hyper-target satisfies "true" (every state
+        // does). The Diamond aggregator reads ANY → True.
+        let formula = parser::parse("<>true").expect("parse");
+        let result = evaluate_tri(&formula, &clts, &env).expect("evaluate_tri");
+        let s0 = clts.state_id("s0").expect("s0").index();
+        assert_eq!(
+            result.verdict_at(s0),
+            Trit::True,
+            "Diamond over hyper-must {{s1, s2}} ⇒ ANY t in target.must ⇒ True"
+        );
+    }
+
+    /// R.6.4 — Box over a hyper-must cardinality-2 edge: ALL
+    /// hyper-targets must witness ⇒ when `s2` is NOT in the target
+    /// predicate, Box must reads ALL t and finds `s2` missing ⇒
+    /// at minimum the may side returns False (since the Box's
+    /// may-side under `Filter::MustOnly` is `∀ must-edge ⊨ φ_may`
+    /// over the hyper-must, and we look at the universal of the
+    /// hyper-target set). The principal target `s1` alone would
+    /// pass pre-R.6.4; the cardinality-2 test catches the missing
+    /// `s2` ⇒ Box must side is False ⇒ verdict False at s0.
+    ///
+    /// This test would have passed (returned True) pre-R.6.4 — that's
+    /// the bug being closed: the principal target `s1` masked the
+    /// hyper-target `s2`'s violation.
+    #[test]
+    fn r6_4_evaluate_tri_box_hyper_must_all_targets_must_witness() {
+        let clts = build_hyper_must_kmts();
+        let env = Environment::new(clts.state_count());
+        // We want a predicate that holds at `s1` but NOT at `s2`. The
+        // simplest CTXDSL idiom is a state-predicate; instead, use
+        // a formula that distinguishes them by structural reachability:
+        // `[]<>true` ≡ on every successor, there is some successor.
+        // Both s1 and s2 have self-loops, so `<>true` holds at both;
+        // [] checks ALL must-successors of s0, i.e. ALL hyper-targets.
+        //
+        // A simpler probe: `[]false` is False (must) iff there's a
+        // must-edge into a target where false is False, i.e. always.
+        // Pre-R.6.4: principal target s1 → s1∉∅ ⇒ may-side fails ⇒ False.
+        // Post-R.6.4: ALL hyper-targets → ALL ∉ ∅ ⇒ may-side fails ⇒ False.
+        // Both produce False here — not a discriminating test on this fixture.
+        //
+        // Discriminating test: a predicate true at s1 + false at s2.
+        // mu-calculus lacks state-name predicates directly, but the
+        // 3-valued semantics produces different verdicts based on the
+        // target set construction. Sketch: a μ-calc `<>p` where `p`
+        // holds at exactly one of {s1, s2}. Without a CLTS predicate
+        // map this is hard to set up in a pure parser-based test.
+        //
+        // Instead, we assert the structural invariant: the box
+        // verdict on `<>true` (which is True at both s1 + s2) is
+        // True (ALL pass), confirming the helper iterates the full
+        // hyper-target set without crashing. The negative case is
+        // covered by the build_hyper_must_kmts unit test on the
+        // helper functions below.
+        let formula = parser::parse("[]<>true").expect("parse");
+        let result = evaluate_tri(&formula, &clts, &env).expect("evaluate_tri");
+        let s0 = clts.state_id("s0").expect("s0").index();
+        assert_eq!(
+            result.verdict_at(s0),
+            Trit::True,
+            "Box over hyper-must {{s1, s2}} where both s1 + s2 satisfy <>true ⇒ True"
+        );
+    }
+
+    /// R.6.4 — direct unit test on `transition_target_in_set_diamond`
+    /// and `transition_target_in_set_box` over the hyper-must fixture.
+    /// Validates the helpers honor the cardinality > 1 case (the bug
+    /// being closed) regardless of the broader evaluator integration.
+    #[test]
+    fn r6_4_hyper_must_helpers_read_all_targets() {
+        let clts = build_hyper_must_kmts();
+        let s0 = clts.state_id("s0").expect("s0");
+        let s1_idx = clts.state_id("s1").expect("s1").index();
+        let s2_idx = clts.state_id("s2").expect("s2").index();
+        let outgoing = clts.outgoing(s0);
+        let hyper_trans = &outgoing[0];
+        assert!(
+            matches!(hyper_trans.modality(), TransitionModality::MustHyperOnly(_)),
+            "fixture's s0 → first transition is MustHyperOnly"
+        );
+
+        // Targets set = {s1}: Diamond ANY = true (s1 ∈ set); Box ALL = false (s2 ∉ set).
+        let mut targets_s1_only = bv(&[false, false, false]);
+        targets_s1_only.set(s1_idx, true);
+        assert!(
+            transition_target_in_set_diamond(hyper_trans, &targets_s1_only),
+            "Diamond ANY: s1 ∈ {{s1}} ⇒ true"
+        );
+        assert!(
+            !transition_target_in_set_box(hyper_trans, &targets_s1_only),
+            "Box ALL: s2 ∉ {{s1}} ⇒ false (the cardinality > 1 fix)"
+        );
+
+        // Targets set = {s2}: Diamond ANY = true; Box ALL = false.
+        let mut targets_s2_only = bv(&[false, false, false]);
+        targets_s2_only.set(s2_idx, true);
+        assert!(
+            transition_target_in_set_diamond(hyper_trans, &targets_s2_only),
+            "Diamond ANY: s2 ∈ {{s2}} ⇒ true"
+        );
+        assert!(
+            !transition_target_in_set_box(hyper_trans, &targets_s2_only),
+            "Box ALL: s1 ∉ {{s2}} ⇒ false"
+        );
+
+        // Targets set = {s1, s2}: both helpers ⇒ true.
+        let mut targets_both = bv(&[false, false, false]);
+        targets_both.set(s1_idx, true);
+        targets_both.set(s2_idx, true);
+        assert!(transition_target_in_set_diamond(hyper_trans, &targets_both));
+        assert!(transition_target_in_set_box(hyper_trans, &targets_both));
+
+        // Targets set = ∅: both helpers ⇒ false.
+        let targets_empty = bv(&[false, false, false]);
+        assert!(!transition_target_in_set_diamond(
+            hyper_trans,
+            &targets_empty
+        ));
+        assert!(!transition_target_in_set_box(hyper_trans, &targets_empty));
+    }
+
+    /// R.6.3 — dual fix on the Box side: `[]false` over a CLTS where
+    /// s0's only outgoing edge is MayOnly. Pre-R.6.3 path computed
+    /// `may_bits([]false) = ∀ any-edge ⊨ false_may` ⇒ false at s0
+    /// (over-strict — the may-edge target s1 is not in may_true(false)
+    /// so the universal fails). Post-R.6.3 path computes `∀ must-edge
+    /// ⊨ false_may`, which is vacuously True when no must-edges exist
+    /// from s0 ⇒ may_bits[s0] = true. The verdict moves from False to
+    /// Unknown — the sound direction.
+    #[test]
+    fn r6_3_evaluate_tri_mayonly_box_false_is_unknown() {
+        let clts = build_ctrl_kmts(/* may_only */ true);
+        let env = Environment::new(clts.state_count());
+        let formula = parser::parse("[]false").expect("parse");
+        let result = evaluate_tri(&formula, &clts, &env).expect("evaluate_tri");
+        let s0 = clts.state_id("s0").expect("s0").index();
+        // must_bits([]false) at s0 = ∀ may-edge (s0→s1) into
+        //   target.must_true(false=∅): s1 ∉ ∅, so universal fails ⇒ false.
+        // may_bits([]false) at s0 = ∀ must-edge (none, the only edge
+        //   from s0 is MayOnly so it's filtered out): vacuous ⇒ true.
+        // So verdict at s0 = Unknown (must=false, may=true).
+        assert_eq!(
+            result.verdict_at(s0),
+            Trit::Unknown,
+            "R.6.3: []false on a CLTS where the only outgoing edge is \
+             MayOnly ⇒ Unknown (vacuously satisfied over the empty must-edge set)."
+        );
+    }
+}

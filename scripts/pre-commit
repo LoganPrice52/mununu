@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# Pre-commit hook — SCOPED VARIANT (2026-06-03).
+#
+# Replaces the prior full-workspace `make ci` invocation with a per-crate
+# scoped test pass. Rationale: `make ci` runs the full workspace nextest
+# (1900+ tests, 30–60 min wall-clock on this hardware) on EVERY commit,
+# which is excessive when most commits touch one or two crates. The
+# scoped variant runs only the tests for touched crates + their
+# downstream consumers.
+#
+# Safety net: the pre-push hook (`scripts/pre-push`) runs the full
+# `make ci` before pushing to remote, so cross-crate drift is still
+# caught locally before it lands on GitHub. CI is the final gate.
+#
+# Doc-only commits (no `crates/` files touched) skip the test phase
+# entirely — only fmt + machete + the workspace-wide doctest run.
+#
+# When in doubt, run `make ci` manually before committing — the scoped
+# hook errs on the side of speed, not exhaustiveness.
+
+set -e
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+# Test-runner selection — see the Makefile `test:` target for the full
+# rationale. Short version: on macOS, nextest's one-process-per-test model
+# pays a synchronous Gatekeeper security assessment on the first exec of
+# every freshly-built (unsigned) test binary (~1–3 s wall, ~0 s CPU,
+# parked in kernel state `U`). Paid thousands of times and starved under
+# the backgrounded hook's lowered priority, it wedges for hours (the
+# 2026-05-27 R.2.5 incident and the 2026-06-07 recurrence). `cargo test`
+# pays the tax once per test-binary (tests run as threads in one process)
+# — ~25× faster locally. So: macOS → cargo test; Linux (CI) → nextest.
+# Override with MUNUNU_TEST_RUNNER=nextest|cargo.
+case "${MUNUNU_TEST_RUNNER:-}" in
+    nextest|cargo) TEST_RUNNER="$MUNUNU_TEST_RUNNER" ;;
+    *)
+        if [ "$(uname -s)" = "Darwin" ]; then
+            TEST_RUNNER=cargo
+        elif command -v cargo-nextest >/dev/null 2>&1; then
+            TEST_RUNNER=nextest
+        else
+            TEST_RUNNER=cargo
+        fi
+        ;;
+esac
+
+# Run the test suite for a single package using the selected runner.
+run_pkg_tests() {
+    if [ "$TEST_RUNNER" = "nextest" ]; then
+        cargo nextest run -p "$1"
+    else
+        cargo test -p "$1"
+    fi
+}
+
+# Detect which crates have staged changes.
+# `--diff-filter=ACMR` = Added / Copied / Modified / Renamed (skip Deleted).
+STAGED=$(git diff --cached --name-only --diff-filter=ACMR)
+TOUCHED_CRATES=$(echo "$STAGED" | grep -oE '^crates/[^/]+' | sort -u || true)
+
+# The mununu workspace dep graph (Cargo.toml `[workspace] members = [".",
+# "crates/mununu-core", "crates/mununu-cli", "crates/mununu-extract"]`):
+# - mununu-core: no workspace deps
+# - mununu-cli: depends on mununu-core
+# - mununu-extract: depends on mununu-core
+# - "." (root package "mununu"): umbrella crate with src/lib.rs + src/main.rs;
+#   depends on mununu-core
+#
+# Expansion rules:
+# - mununu-core touched ⇒ all 3 sub-crates need testing (they all
+#   consume mununu-core's API).
+# - Root Cargo.toml / Cargo.lock / src/ changes ⇒ all 4 packages
+#   need testing (dep graph or shared sources may have shifted).
+# - mununu-cli OR mununu-extract alone ⇒ scoped to that crate.
+if echo "$TOUCHED_CRATES" | grep -q 'crates/mununu-core'; then
+    TOUCHED_CRATES="crates/mununu-core
+crates/mununu-cli
+crates/mununu-extract"
+fi
+# Root package touched? Includes root Cargo.toml/Cargo.lock changes
+# (dep graph shift) or root src/*.rs (umbrella crate sources).
+ROOT_TOUCHED=0
+if echo "$STAGED" | grep -qE '^(src/.*\.rs|Cargo\.toml|Cargo\.lock)$'; then
+    ROOT_TOUCHED=1
+    # Conservative: expand to all sub-crates too since the root's
+    # dep graph touches them all.
+    TOUCHED_CRATES="crates/mununu-core
+crates/mununu-cli
+crates/mununu-extract"
+fi
+
+# Always-run cheap checks (no compilation cost).
+echo "Running cargo fmt --check (workspace)..."
+cargo fmt --all -- --check
+
+echo "Checking for unused dependencies (cargo machete)..."
+cargo machete
+
+# When no crate files AND no root sources are staged (e.g. doc-only
+# / plan / README / CI config / scripts changes), skip the compile/
+# test phase entirely. The pre-push hook will run the full workspace
+# sweep before the push hits remote.
+if [ -z "$TOUCHED_CRATES" ] && [ $ROOT_TOUCHED -eq 0 ]; then
+    echo "No Rust sources or Cargo manifests touched; skipping scoped test phase."
+    echo "Pre-push hook will run full-workspace make ci before push."
+    echo "All pre-commit checks passed."
+    exit 0
+fi
+
+echo ""
+echo "Scoped test phase — touched crates:"
+echo "$TOUCHED_CRATES" | sed 's/^/  - /'
+echo ""
+
+# Per-crate clippy (with -D warnings, matches the workspace lint rule).
+for crate_path in $TOUCHED_CRATES; do
+    crate=$(basename "$crate_path")
+    echo "Running cargo clippy for $crate..."
+    cargo clippy -p "$crate" --all-targets -- -D warnings
+done
+
+# Per-crate tests (runner selected above: macOS → cargo test, else nextest).
+for crate_path in $TOUCHED_CRATES; do
+    crate=$(basename "$crate_path")
+    echo "Running tests for $crate (runner: $TEST_RUNNER)..."
+    run_pkg_tests "$crate"
+done
+
+# Root package (`.` workspace member, package name `mununu`) — test
+# only when root src/ or Cargo.toml was touched. The per-crate loop
+# above doesn't cover it because root isn't under `crates/`.
+if [ $ROOT_TOUCHED -eq 1 ]; then
+    echo "Running cargo clippy for root package (mununu)..."
+    cargo clippy -p mununu --all-targets -- -D warnings
+    echo "Running tests for root package (mununu) (runner: $TEST_RUNNER)..."
+    run_pkg_tests mununu
+fi
+
+# Workspace-wide doctests. Fast — doctests compile + run quickly per
+# item. Kept workspace-scoped because a downstream crate's doctest can
+# fail on an upstream API change even if the upstream test suite
+# passes.
+echo "Running cargo test --workspace --doc..."
+cargo test --workspace --doc
+
+# Mirrors the dedicated `cargo test --lib api --features api` step in
+# `.github/workflows/ci.yml`. Always run; the API module is small.
+echo "Testing API module..."
+cargo test --lib api --features api
+
+echo ""
+echo "All pre-commit checks passed."
+echo "NOTE: full-workspace tests run in pre-push (scripts/pre-push) and CI (nextest)."

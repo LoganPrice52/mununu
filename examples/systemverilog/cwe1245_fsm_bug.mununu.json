@@ -1,0 +1,41 @@
+{
+  "$schema": "mununu_sv_annotation_v1",
+  "module": "cwe1245_fsm_bug",
+  "source": "cwe1245_fsm_bug.sv",
+  "signals": [
+    {
+      "name": "state",
+      "abstraction": "enum",
+      "variants": ["IDLE", "READING", "WRITING", "UNDEF"],
+      "value_map": [
+        {"name": "IDLE", "value": 1},
+        {"name": "READING", "value": 2},
+        {"name": "WRITING", "value": 4}
+      ],
+      "note": "One-hot FSM — UNDEF catches all invalid bit patterns (3'b000, 3'b011, 3'b101, 3'b110, 3'b111)"
+    }
+  ],
+  "inputs": [
+    {"name": "req_read", "abstraction": "boolean"},
+    {"name": "req_write", "abstraction": "boolean"},
+    {"name": "grant", "abstraction": "boolean"},
+    {"name": "glitch", "abstraction": "boolean"}
+  ],
+  "properties": [
+    {
+      "id": "recoverable",
+      "formula": "mu X. (state_IDLE || <> X)",
+      "description": "Reachability of IDLE from the current state. Fails at the bug's UNDEF state (no outgoing transitions), but holds at initial IDLE in both bug and fixed because IDLE itself satisfies trivially."
+    },
+    {
+      "id": "always_recoverable",
+      "formula": "nu Y. ((mu X. (state_IDLE || <> X)) && [] Y)",
+      "description": "From EVERY reachable state — including after a glitch into UNDEF — IDLE remains reachable. Bug fails at initial: the reachable state UNDEF has no outgoing transitions, so recovery is impossible from there. Fixed passes: UNDEF transitions back to IDLE via the default case."
+    },
+    {
+      "id": "safety",
+      "formula": "nu X. ([] X)",
+      "description": "Baseline: all states have successors. Holds on bug AND fixed (UNDEF in bug still has implicit self-loop from the Kripke abstraction)."
+    }
+  ]
+}

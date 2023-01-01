@@ -1,0 +1,1935 @@
+//! Yosys child-process driver — elaborates SystemVerilog to BTOR2.
+//!
+//! # Architecture (per §13.4 of the RTL roadmap)
+//!
+//! Yosys is invoked **as a child process** via [`std::process::Command`].
+//! No linking. No FFI. Yosys is ISC-licensed; the integration is license-clean
+//! for any mununu downstream license.
+//!
+//! ```text
+//!   .sv source ─► tempdir/work.sv
+//!                       │
+//!                       ▼  yosys -p "read_verilog -formal -sv ...; prep -top X; chformal -lower; write_btor ..."
+//!                       │
+//!                  tempdir/design.btor
+//!                       │
+//!                       ▼  super::btor2::parser::parse(...)
+//!                  Btor2File ─► AdapterIR ─► CTXDSL
+//! ```
+//!
+//! # Hard rules
+//!
+//! - **Never enable Yosys's optional Verific frontend.** It is commercial and
+//!   would taint the binary. The driver passes only `-p` (no `-Q -F` or
+//!   plugin-load arguments) and verifies (best-effort) that the binary in
+//!   `$PATH` is a stock build by checking the `-V` banner for `verific`.
+//! - **No persistent state in the working tree.** The driver writes only to
+//!   a per-call tempdir which is removed (or kept for inspection if
+//!   `MUNUNU_KEEP_YOSYS_TMP=1` is set).
+//!
+//! # Phase 1 scope
+//!
+//! - Single SV file or multiple SV files passed as `additional_sources`.
+//! - User specifies the top module via [`YosysOptions::top`] or it is inferred
+//!   from the file name (best-effort).
+//! - Multi-clock SVA, classes, and Verific-only constructs are out of scope —
+//!   Yosys errors will surface with a layer-tagged context (`adapter/yosys: ...`).
+
+use crate::adapter::{
+    AdapterError, AdapterErrorKind, AdapterOptions, AdapterOutput, FormatAdapter, SourceFormat,
+    SourceInfo,
+};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Yosys-specific options.
+#[derive(Debug, Clone, Default)]
+pub struct YosysOptions {
+    /// Top-level module (if empty, the driver lets Yosys auto-detect).
+    pub top: Option<String>,
+    /// Additional SV source files to compile alongside the primary input.
+    pub additional_sources: Vec<(String, String)>,
+    /// Skip the Verific-taint check (for testing).
+    pub skip_verific_check: bool,
+    /// Optional original path of the primary SV source. Used only to
+    /// rewrite the `source_file` field of any auto-emitted black-box
+    /// sidecar (Document B task B3) — yosys sees the SV through a
+    /// per-call tempdir, so without this hint the sidecars would point
+    /// at `/tmp/.../work.sv`. The user expects the path of the file
+    /// they actually invoked mununu on.
+    pub primary_source_path: Option<String>,
+    /// Run `sv2v` as a preprocessing pass before Yosys. Unblocks Yosys's
+    /// built-in parser for modern SystemVerilog constructs it doesn't
+    /// accept — most notably the SV2009/2012 module-header import
+    /// syntax `module M import pkg::*; (ports);` used by Caliptra-RTL,
+    /// OpenTitan, ibex, cv32e40p, and similar open-source RTL.
+    ///
+    /// Requires `sv2v` (zachjs/sv2v ≥ 0.0.10 recommended) on `$PATH` or
+    /// in `MUNUNU_SV2V_PATH`. Defaults to `false` so existing examples
+    /// keep their current parse behavior. Opt in via the CLI flag
+    /// `--preprocessor sv2v` or the API field `use_sv2v: true` on the
+    /// import request.
+    pub use_sv2v: bool,
+    /// When `true`, Yosys's `setundef -anyseq` pass replaces every
+    /// undefined net with a fresh symbolic choice instead of pinning
+    /// it to zero. Preserves CWE-1245-class bug-bearing semantics
+    /// (the unmatched-case path admits any value) at the cost of
+    /// introducing `$anyseq` state cells — the bit-blast state-bit
+    /// count can grow substantially. **Default: `false`** (matches
+    /// historical `setundef -zero` behaviour; small state space; bug
+    /// silently transformed away). See the SOUNDNESS comment in
+    /// [`build_script`] for the trade-off.
+    ///
+    /// **Precedence**: when both `setundef_anyseq` and
+    /// [`Self::setundef_anyconst`] are `true`, `setundef_anyseq`
+    /// wins (it is the strictly more permissive policy).
+    pub setundef_anyseq: bool,
+    /// R-Y1 (§Phase 8) — When `true`, Yosys's `setundef -anyconst`
+    /// pass replaces every undefined net with a single nondeterministic
+    /// constant input (NOT a per-cycle state cell). The solver chooses
+    /// any concrete value at init; the value is then fixed for the
+    /// entire run. Strictly between `-zero` (deterministic; masks
+    /// bugs) and `-anyseq` (per-cycle havoc; state-space explosion):
+    /// adds `|undef_bits|` constant *inputs* without inflating the
+    /// per-cycle state count.
+    ///
+    /// **The intermediate the Caliptra CWE-1245 fixture has been
+    /// waiting for.** Under `-zero` the bug encodings `{5, 6, 7}` of
+    /// `boot_fsm_ns` are unreachable from the deterministic 0-init;
+    /// under `-anyseq` they appear but the state-bit count exceeds
+    /// `MAX_STATE_BITS = 20`. Under `-anyconst` the solver picks an
+    /// init in `{0..7}` and the run proceeds with that init held
+    /// constant; the bug-bearing encodings become reachable without
+    /// per-cycle havoc inflation.
+    ///
+    /// **Default: `false`** (preserves the historical `-zero`
+    /// behaviour; existing fixtures' verdicts unchanged). Opt in
+    /// via the API field or the CLI flag once R.0a / R.0b expose
+    /// it.
+    ///
+    /// **Precedence**: when both this and `setundef_anyseq` are
+    /// `true`, `setundef_anyseq` wins (strictly more permissive).
+    pub setundef_anyconst: bool,
+    /// R-Y2 (§Phase 8 §8.1) — Per-signal init-policy overrides:
+    /// `(signal_name, InitPolicy)` pairs. The Yosys script-builder
+    /// emits `setattr -set <attr> <val> w:<signal>` for each entry
+    /// between `hierarchy` and `proc`, giving surgical control over
+    /// individual signals. **Per-signal overrides take precedence
+    /// over the global `setundef_*` flags for the signals listed**
+    /// — e.g. set `setundef_anyconst = false` globally but list
+    /// `("boot_fsm_ns", InitPolicy::Anyconst)` in this vector to
+    /// apply anyconst only to that one signal (the Caliptra fixture
+    /// pattern; closes §Phase 8 §8.2's load-bearing fix).
+    ///
+    /// **Default**: empty vec (no overrides; global policy applies
+    /// to all signals). Populated by `crates/mununu-cli/src/loader.rs`
+    /// from the sidecar's `SvAnnotation::init_policy_overrides()` —
+    /// see that helper for the deterministic ordering.
+    pub init_policy_overrides: InitPolicyOverrides,
+    /// When `true`, the per-submodule BTOR2 emission path is engaged
+    /// (R.0b — KMTS pivot). Each submodule reachable from the top is
+    /// emitted as its own BTOR2 file by running Yosys once per
+    /// submodule with `hierarchy -top <m>` (no `flatten`). The R.2
+    /// KMTS lifter consumes the per-submodule outputs; the top-level
+    /// netlist drives composition (per
+    /// [`docs/design/native-sv-abstraction.md`](../../docs/design/native-sv-abstraction.md)
+    /// §3 and §4).
+    ///
+    /// This is *independent* of the legacy single-BTOR2 path: callers
+    /// that set this opt out of the existing `translate_sv` and use
+    /// [`translate_sv_per_module`] instead.
+    pub per_module_btor: bool,
+    /// When set, the per-submodule BTOR2 files are persisted to this
+    /// directory (one `<module_name>.btor2` per submodule) for
+    /// downstream consumption / inspection. The directory is created
+    /// if missing. When `None` (default), the per-submodule files live
+    /// in a transient per-call tempdir and are dropped after the
+    /// per-module translation completes — the [`AdapterOutput`]s still
+    /// carry the CLTS, sidecars, and partition summaries the BTOR2
+    /// adapter produced.
+    pub per_module_output_dir: Option<PathBuf>,
+}
+
+/// SV-via-Yosys adapter — wraps the BTOR2 path with a Yosys subprocess.
+pub struct YosysAdapter;
+
+impl FormatAdapter for YosysAdapter {
+    fn detect(_content: &str) -> bool {
+        // Detection of "this is SV that should go through Yosys" happens at
+        // the format-routing layer (CLI flag `--frontend yosys`, or the
+        // `.sv`/`.v` extension when the user opts into the Yosys path).
+        // The bare-content detector returns false so auto_translate does
+        // not accidentally route plain SV here.
+        false
+    }
+
+    fn translate(content: &str, options: &AdapterOptions) -> Result<AdapterOutput, AdapterError> {
+        translate_sv(content, options, &YosysOptions::default())
+    }
+}
+
+/// Translate SystemVerilog source to AdapterOutput by invoking Yosys and
+/// reading back the BTOR2.
+pub fn translate_sv(
+    content: &str,
+    options: &AdapterOptions,
+    yopts: &YosysOptions,
+) -> Result<AdapterOutput, AdapterError> {
+    let yosys = locate_yosys()?;
+    if !yopts.skip_verific_check {
+        verify_no_verific(&yosys)?;
+    }
+
+    let tmp = TempDir::new("mununu-yosys")?;
+    let primary = tmp.path().join("work.sv");
+    write_file(&primary, content)?;
+
+    let mut sources = vec![primary.clone()];
+    for (name, src) in &yopts.additional_sources {
+        let p = tmp.path().join(name);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).map_err(io_err)?;
+        }
+        write_file(&p, src)?;
+        sources.push(p);
+    }
+
+    // Optional sv2v preprocessing pass. sv2v translates modern SV
+    // constructs Yosys's built-in parser doesn't accept (notably the
+    // module-header `import pkg::*;` syntax) into Verilog-2005 that
+    // Yosys handles cleanly. Activated by `YosysOptions::use_sv2v`
+    // (the only switch — wire `--preprocessor sv2v` on the CLI or
+    // `use_sv2v: true` on the API into this field).
+    if yopts.use_sv2v {
+        let sv2v = locate_sv2v()?;
+        let preprocessed = tmp.path().join("preprocessed.sv");
+        // Include-search path: the parent dir of the primary source on
+        // disk, if known. `caliptra_sva.svh` and similar header files
+        // live next to the `.sv` the user invoked us on; sv2v can't
+        // see them otherwise because mununu staged a per-call tempdir.
+        //
+        // Canonicalize to an absolute path so relative invocations
+        // (e.g. `mununu context eval foo.sv` from the source dir)
+        // resolve to a usable `-I` rather than the empty-parent path.
+        let include_dirs: Vec<PathBuf> = yopts
+            .primary_source_path
+            .as_ref()
+            .and_then(|p| {
+                let abs = Path::new(p)
+                    .canonicalize()
+                    .unwrap_or_else(|_| PathBuf::from(p));
+                abs.parent().map(Path::to_path_buf)
+            })
+            .into_iter()
+            .collect();
+        run_sv2v(&sv2v, &sources, &include_dirs, &preprocessed)?;
+        // Replace the original .sv inputs with the single combined
+        // Verilog-2005 file. sv2v resolves cross-file packages,
+        // interfaces, and parameters in one pass, so feeding the
+        // combined output to Yosys is the documented correct usage.
+        sources = vec![preprocessed];
+    }
+
+    let btor_path = tmp.path().join("design.btor");
+    let hier_json_path = tmp.path().join("hier.json");
+    let script = build_script(
+        &sources,
+        yopts.top.as_deref(),
+        &btor_path,
+        &hier_json_path,
+        yopts.setundef_anyseq,
+        yopts.setundef_anyconst,
+        &yopts.init_policy_overrides,
+    );
+
+    let output = Command::new(&yosys)
+        .arg("-q")
+        .arg("-p")
+        .arg(&script)
+        .output()
+        .map_err(|e| AdapterError {
+            kind: AdapterErrorKind::ParseError,
+            message: format!("adapter/yosys: failed to spawn yosys: {e}"),
+            location: None,
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        return Err(AdapterError {
+            kind: AdapterErrorKind::ParseError,
+            message: format!(
+                "adapter/yosys: yosys exited with status {} \nstdout:\n{stdout}\nstderr:\n{stderr}",
+                output.status
+            ),
+            location: None,
+        });
+    }
+
+    let btor = std::fs::read_to_string(&btor_path).map_err(|e| AdapterError {
+        kind: AdapterErrorKind::ParseError,
+        message: format!(
+            "adapter/yosys: yosys ran but did not produce {} ({e})",
+            btor_path.display()
+        ),
+        location: None,
+    })?;
+
+    // Document B task B1: capture the top module's port directions
+    // from the pre-flatten hierarchy snapshot, feed them through the
+    // BTOR2 reader so it can classify inputs by direction instead of
+    // defaulting every input to `Uncontrollable`. Falls back to the
+    // historical behaviour if the hierarchy file isn't readable.
+    let top_directions: std::collections::HashMap<
+        String,
+        crate::controllability::BoundaryDirection,
+    > = std::fs::read_to_string(&hier_json_path)
+        .ok()
+        .map(|body| parse_top_module_port_directions(&body, yopts.top.as_deref()))
+        .unwrap_or_default();
+
+    let btor_options = if top_directions.is_empty() {
+        options.clone()
+    } else {
+        crate::adapter::AdapterOptions {
+            port_directions: top_directions,
+            ..options.clone()
+        }
+    };
+
+    // Hand the BTOR2 to the BTOR2 adapter.
+    let mut out =
+        super::btor2::Btor2Adapter::translate(&btor, &btor_options).map_err(|mut e| {
+            e.message = format!("adapter/yosys: BTOR2 reader failed: {}", e.message);
+            e
+        })?;
+
+    // Re-tag the source format so users see this as the SV-via-Yosys path.
+    out.source_info = SourceInfo {
+        format: SourceFormat::SystemVerilog,
+        ..out.source_info
+    };
+
+    // Document B task B2 + B3 (yosys half): scan the pre-flatten
+    // hierarchy snapshot for `(* blackbox *)` modules and auto-emit
+    // `BlackBoxInterface.json` + `GapMarkerReport.json` sidecars for
+    // each. The hierarchy file is best-effort — if yosys did not
+    // produce it, we proceed without sidecars rather than failing the
+    // whole translation.
+    if let Ok(hier_body) = std::fs::read_to_string(&hier_json_path) {
+        let mut blackboxes = parse_blackbox_modules(&hier_body);
+        // Rewrite the tempdir path back to the user's primary source
+        // path when known. Yosys saw the SV as `<tempdir>/work.sv`;
+        // the user expects to see the path they actually invoked
+        // mununu on.
+        if let Some(real_path) = yopts.primary_source_path.as_ref() {
+            let tempdir_prefix = primary.to_string_lossy().into_owned();
+            for bb in blackboxes.iter_mut() {
+                if let Some(ref src) = bb.source_file
+                    && src == &tempdir_prefix
+                {
+                    bb.source_file = Some(real_path.clone());
+                }
+            }
+        }
+        if !blackboxes.is_empty() {
+            let opts = crate::contract::discover::DiscoverOptions {
+                force_controllable: &[],
+                force_uncontrollable: &[],
+                emit_fairness_gap: false,
+                corpus: None,
+            };
+            let sidecars = crate::contract::discover::build_blackbox_sidecars(&blackboxes, &opts);
+            out.sidecars.extend(sidecars);
+        }
+    }
+
+    Ok(out)
+}
+
+/// One submodule's translated output, as returned by
+/// [`translate_sv_per_module`]. The `btor2_path` is `Some(..)` when
+/// `yopts.per_module_output_dir` was set (the BTOR2 file persists);
+/// `None` when the per-call tempdir is in use.
+#[derive(Debug, Clone)]
+pub struct PerModuleOutput {
+    pub module_name: String,
+    pub btor2_path: Option<PathBuf>,
+    pub output: AdapterOutput,
+}
+
+/// Translate a SystemVerilog design into one [`AdapterOutput`] *per
+/// submodule*, with Yosys's `hierarchy -check` preserving module
+/// boundaries and no `flatten` pass running anywhere on the path. This
+/// is the R.0b KMTS-pipeline frontend: each submodule reachable from
+/// the top is emitted as a separate BTOR2 file, then read back through
+/// the existing BTOR2 adapter to produce a per-submodule
+/// `AdapterOutput`.
+///
+/// Strategy: two-pass invocation of Yosys.
+///
+/// 1. **Discovery pass.** Run Yosys with the user's `read_verilog`
+///    sources + `hierarchy -check -top <top>` + `proc` + `write_json`.
+///    This produces a hierarchy snapshot from which the submodule list
+///    is enumerated. The pass runs even when there is only one module
+///    in the design (returning a singleton list).
+/// 2. **Per-module emission pass.** For each submodule, run Yosys
+///    again, this time with `hierarchy -check -top <m>` (no
+///    `flatten`), then the same `async2sync; chformal -lower;
+///    dffunmap; setundef …; write_btor` tail as the legacy
+///    single-BTOR2 path. Each per-module BTOR2 is fed through the
+///    BTOR2 adapter to produce an `AdapterOutput`.
+///
+/// The cost (~N Yosys invocations for an N-submodule design) is
+/// acceptable for the small multi-module fixtures the M.0–M.4
+/// validation milestones target. A single-invocation variant using
+/// Yosys `select` is feasible in principle but introduces select-scope
+/// subtleties that the two-pass shape avoids.
+pub fn translate_sv_per_module(
+    content: &str,
+    options: &AdapterOptions,
+    yopts: &YosysOptions,
+) -> Result<Vec<PerModuleOutput>, AdapterError> {
+    let yosys = locate_yosys()?;
+    if !yopts.skip_verific_check {
+        verify_no_verific(&yosys)?;
+    }
+
+    let tmp = TempDir::new("mununu-yosys-per-module")?;
+    let primary = tmp.path().join("work.sv");
+    write_file(&primary, content)?;
+
+    let mut sources = vec![primary.clone()];
+    for (name, src) in &yopts.additional_sources {
+        let p = tmp.path().join(name);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).map_err(io_err)?;
+        }
+        write_file(&p, src)?;
+        sources.push(p);
+    }
+
+    // Optional sv2v preprocessing. Same shape as `translate_sv`.
+    if yopts.use_sv2v {
+        let preprocessed = tmp.path().join("preprocessed.sv");
+        let include_dirs: Vec<PathBuf> = yopts
+            .primary_source_path
+            .as_ref()
+            .and_then(|p| {
+                let abs = Path::new(p)
+                    .canonicalize()
+                    .unwrap_or_else(|_| PathBuf::from(p));
+                abs.parent().map(Path::to_path_buf)
+            })
+            .into_iter()
+            .collect();
+        preprocess_sv(&sources, &include_dirs, &preprocessed)?;
+        sources = vec![preprocessed];
+    }
+
+    // Pass 1 — discovery. Use `hierarchy -auto-top` when the caller did
+    // not provide one (matches the legacy build_script).
+    let hier_json_path = tmp.path().join("hier.json");
+    let discovery_script = build_discovery_script(&sources, yopts.top.as_deref(), &hier_json_path);
+    run_yosys(&yosys, &discovery_script)?;
+
+    let hier_body = std::fs::read_to_string(&hier_json_path).map_err(|e| AdapterError {
+        kind: AdapterErrorKind::ParseError,
+        message: format!(
+            "adapter/yosys: per-module discovery pass succeeded but hierarchy snapshot {} is unreadable ({e})",
+            hier_json_path.display()
+        ),
+        location: None,
+    })?;
+    let submodules = enumerate_submodules(&hier_body, yopts.top.as_deref());
+    if submodules.is_empty() {
+        return Err(AdapterError {
+            kind: AdapterErrorKind::ParseError,
+            message: "adapter/yosys: per-module emission found no non-blackbox modules in the hierarchy snapshot".into(),
+            location: None,
+        });
+    }
+
+    // Per-module port directions: parse the discovery snapshot once;
+    // every submodule's directions live in the same JSON document.
+    let top_directions_per_module =
+        parse_port_directions_per_module(&hier_body, yopts.top.as_deref());
+
+    // Choose output directory for the per-submodule BTOR2 files.
+    let out_dir = match &yopts.per_module_output_dir {
+        Some(dir) => {
+            std::fs::create_dir_all(dir).map_err(io_err)?;
+            dir.clone()
+        }
+        None => tmp.path().to_path_buf(),
+    };
+    let persist = yopts.per_module_output_dir.is_some();
+
+    // Pass 2 — per-submodule emission. For each module, run Yosys with
+    // `hierarchy -top <m>` (no flatten) and emit `<m>.btor2`. Feed each
+    // BTOR2 through the existing BTOR2 adapter.
+    let mut outputs = Vec::with_capacity(submodules.len());
+    for module_name in &submodules {
+        let btor_path = out_dir.join(format!("{module_name}.btor2"));
+        let script = build_per_module_script(
+            &sources,
+            module_name,
+            &btor_path,
+            yopts.setundef_anyseq,
+            yopts.setundef_anyconst,
+            &yopts.init_policy_overrides,
+        );
+        run_yosys(&yosys, &script)?;
+
+        let btor = std::fs::read_to_string(&btor_path).map_err(|e| AdapterError {
+            kind: AdapterErrorKind::ParseError,
+            message: format!(
+                "adapter/yosys: per-module pass for '{module_name}' produced no BTOR2 at {} ({e})",
+                btor_path.display()
+            ),
+            location: None,
+        })?;
+
+        // Per-module port-direction context (Document B task B1 — same
+        // mechanism as `translate_sv`, scoped to each submodule's
+        // boundary).
+        let btor_options = match top_directions_per_module.get(module_name) {
+            Some(directions) if !directions.is_empty() => crate::adapter::AdapterOptions {
+                port_directions: directions.clone(),
+                ..options.clone()
+            },
+            _ => options.clone(),
+        };
+
+        let mut out =
+            super::btor2::Btor2Adapter::translate(&btor, &btor_options).map_err(|mut e| {
+                e.message = format!(
+                    "adapter/yosys: per-module BTOR2 reader failed for '{module_name}': {}",
+                    e.message
+                );
+                e
+            })?;
+        out.source_info = SourceInfo {
+            format: SourceFormat::SystemVerilog,
+            ..out.source_info
+        };
+
+        outputs.push(PerModuleOutput {
+            module_name: module_name.clone(),
+            btor2_path: if persist { Some(btor_path) } else { None },
+            output: out,
+        });
+    }
+
+    Ok(outputs)
+}
+
+/// Yosys discovery-pass script: read sources, set up hierarchy,
+/// elaborate processes, dump hierarchy snapshot. Stops before
+/// `flatten` / `async2sync` because the per-module emission pass
+/// repeats those steps with a different top.
+fn build_discovery_script(sources: &[PathBuf], top: Option<&str>, hier_json_out: &Path) -> String {
+    let read_cmds: Vec<String> = sources
+        .iter()
+        .map(|p| format!("read_verilog -formal -sv {}", p.display()))
+        .collect();
+    let hier = match top {
+        Some(t) => format!("hierarchy -check -top {t}"),
+        None => "hierarchy -check -auto-top".to_string(),
+    };
+    format!(
+        "{}; {hier}; proc; write_json {}",
+        read_cmds.join("; "),
+        hier_json_out.display()
+    )
+}
+
+/// Per-submodule emission script. Runs the same chain as `build_script`
+/// but with `<m>` as the top — *each submodule is treated as a
+/// self-contained design here*. Internal `flatten` is applied within
+/// each submodule's scope because BTOR2 has no notion of sub-module
+/// references: any `$paramod` parametrised cells the submodule
+/// instantiates must be inlined into the emitted BTOR2.
+///
+/// The "no flatten" rule of the KMTS-pipeline frontend applies at the
+/// *discovery* boundary (so per-submodule enumeration sees real module
+/// boundaries) and at *cross-submodule composition* (driven by the
+/// top-level netlist, not by Yosys). Within a single submodule's BTOR2,
+/// flatten is the correct call.
+fn build_per_module_script(
+    sources: &[PathBuf],
+    module: &str,
+    btor_out: &Path,
+    setundef_anyseq: bool,
+    setundef_anyconst: bool,
+    init_policy_overrides: &InitPolicyOverrides,
+) -> String {
+    let read_cmds: Vec<String> = sources
+        .iter()
+        .map(|p| format!("read_verilog -formal -sv {}", p.display()))
+        .collect();
+    let setundef_pass = select_setundef_pass(setundef_anyseq, setundef_anyconst);
+    let per_signal = emit_init_policy_setattrs(init_policy_overrides);
+    format!(
+        "{}; hierarchy -check -top {module}; {per_signal}proc; flatten; async2sync; chformal -lower; dffunmap; {setundef_pass}; write_btor {}",
+        read_cmds.join("; "),
+        btor_out.display()
+    )
+}
+
+/// R-Y1 (§Phase 8) — Three-way precedence for the Yosys `setundef`
+/// pass selection. `anyseq` wins over `anyconst` (strictly more
+/// permissive); `anyconst` wins over the default `zero`.
+///
+/// Trade-off table per §Phase 8 §8.1:
+///
+/// ```text
+///                  | extra state cells       | bug-bearing semantics
+/// -----------------+-------------------------+--------------------------
+/// `setundef -zero` | 0                       | NO (silently masks CWE-1245-class)
+/// `-anyconst`      | 0 (constant inputs)     | YES (init nondeterminism)
+/// `-anyseq`        | N per cycle per undef   | YES (per-cycle nondeterminism)
+/// ```
+///
+/// **Default**: `-zero` (preserves historical behaviour; existing
+/// fixtures' verdicts unchanged).
+fn select_setundef_pass(anyseq: bool, anyconst: bool) -> &'static str {
+    match (anyseq, anyconst) {
+        (true, _) => "setundef -anyseq",
+        (false, true) => "setundef -anyconst",
+        (false, false) => "setundef -zero",
+    }
+}
+
+/// Spawn Yosys with the given script. Captures stdout/stderr into the
+/// `AdapterError` message on failure.
+fn run_yosys(yosys: &Path, script: &str) -> Result<(), AdapterError> {
+    let output = Command::new(yosys)
+        .arg("-q")
+        .arg("-p")
+        .arg(script)
+        .output()
+        .map_err(|e| AdapterError {
+            kind: AdapterErrorKind::ParseError,
+            message: format!("adapter/yosys: failed to spawn yosys: {e}"),
+            location: None,
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        return Err(AdapterError {
+            kind: AdapterErrorKind::ParseError,
+            message: format!(
+                "adapter/yosys: yosys exited with status {} (script: {script})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                output.status
+            ),
+            location: None,
+        });
+    }
+    Ok(())
+}
+
+/// Enumerate submodule names from a Yosys `write_json` hierarchy
+/// snapshot. Returns module names in deterministic (sorted) order,
+/// excluding the top module and any module flagged `(* blackbox *)`
+/// (blackbox bodies are not extractable to BTOR2).
+///
+/// When `explicit_top` is provided, it is excluded from the result.
+/// When `explicit_top` is `None`, the function attempts to discover
+/// the top via the `(* top *)` attribute and excludes it. If no top
+/// is identifiable, every non-blackbox module is returned (the caller
+/// can decide what to do).
+pub fn enumerate_submodules(hier_json: &str, explicit_top: Option<&str>) -> Vec<String> {
+    let root: serde_json::Value = match serde_json::from_str(hier_json) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    let modules = match root.get("modules").and_then(|m| m.as_object()) {
+        Some(m) => m,
+        None => return Vec::new(),
+    };
+
+    // Determine which name to exclude as the top.
+    let auto_top: Option<String> = modules.iter().find_map(|(name, body)| {
+        let is_top = body
+            .get("attributes")
+            .and_then(|a| a.get("top"))
+            .map(|v| v.as_str().is_some_and(|s| s.ends_with('1')))
+            .unwrap_or(false);
+        if is_top { Some(name.clone()) } else { None }
+    });
+    let top_name = explicit_top.map(str::to_string).or(auto_top);
+
+    let mut out: Vec<String> = modules
+        .iter()
+        .filter(|(name, body)| {
+            if Some(name.as_str()) == top_name.as_deref() {
+                return false;
+            }
+            let is_bb = body
+                .get("attributes")
+                .and_then(|a| a.get("blackbox"))
+                .map(|v| v.as_str().is_some_and(|s| s.ends_with('1')))
+                .unwrap_or(false);
+            if is_bb {
+                return false;
+            }
+            // Yosys mangles parameterised module instances as
+            // `$paramod$<hash>\<original_name>`. These represent a
+            // specific parameter elaboration of a generic module and
+            // cannot be re-elaborated as `hierarchy -top` from the
+            // original source — the parameter context is lost outside
+            // the instantiating scope. Skip them; the parent wrapper's
+            // BTOR2 already contains the elaborated logic (Yosys's
+            // `write_btor` inlines parameterised cells because BTOR2
+            // has no notion of sub-module references).
+            !name.starts_with("$paramod")
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    out.sort();
+
+    // If there are no non-top non-blackbox modules, fall back to
+    // emitting just the top — designs with a single module (the
+    // typical hand-written fixture) still produce one BTOR2 file.
+    if out.is_empty()
+        && let Some(top) = top_name
+        && modules.contains_key(&top)
+    {
+        out.push(top);
+    }
+
+    out
+}
+
+/// Parse port directions for *every* module in the hierarchy snapshot.
+/// Used by [`translate_sv_per_module`] to pass each submodule's
+/// boundary direction map into the BTOR2 adapter (Document B task B1
+/// extension to multi-module).
+fn parse_port_directions_per_module(
+    hier_json: &str,
+    _explicit_top: Option<&str>,
+) -> HashMap<String, HashMap<String, crate::controllability::BoundaryDirection>> {
+    use crate::controllability::BoundaryDirection;
+
+    let root: serde_json::Value = match serde_json::from_str(hier_json) {
+        Ok(v) => v,
+        Err(_) => return HashMap::new(),
+    };
+    let modules = match root.get("modules").and_then(|m| m.as_object()) {
+        Some(m) => m,
+        None => return HashMap::new(),
+    };
+
+    let mut all = HashMap::new();
+    for (module_name, body) in modules {
+        let port_map = match body.get("ports").and_then(|p| p.as_object()) {
+            Some(p) => p,
+            None => continue,
+        };
+        let mut per_module = HashMap::new();
+        for (name, info) in port_map {
+            let direction_str = info
+                .get("direction")
+                .and_then(|d| d.as_str())
+                .unwrap_or("input");
+            let direction = match direction_str {
+                "input" => BoundaryDirection::Input,
+                "output" => BoundaryDirection::Output,
+                "inout" => BoundaryDirection::Inout,
+                _ => BoundaryDirection::Internal,
+            };
+            per_module.insert(name.clone(), direction);
+        }
+        all.insert(module_name.clone(), per_module);
+    }
+    all
+}
+
+/// Parse the yosys `write_json` output and extract any modules with the
+/// `(* blackbox *)` attribute as `BlackBoxInterface` records. Returns an
+/// empty Vec on parse failures — the sidecar emission is best-effort
+/// and should not fail the whole adapter run if yosys's JSON schema
+/// drifts under us.
+///
+/// Yosys's JSON layout (per `yosys -p 'write_json --help'`):
+///
+/// ```text
+/// {
+///   "modules": {
+///     "<name>": {
+///       "attributes": { "blackbox": "00…001", "src": "foo.sv:10.1-..." },
+///       "ports":      { "<port>": { "direction": "input|output|inout", "bits": [...] } },
+///       …
+///     }
+///   }
+/// }
+/// ```
+fn parse_blackbox_modules(hier_json: &str) -> Vec<crate::contract::discover::BlackBoxInterface> {
+    use crate::contract::discover::{BlackBoxInterface, PortDescriptor};
+    use crate::controllability::BoundaryDirection;
+
+    let root: serde_json::Value = match serde_json::from_str(hier_json) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    let modules = match root.get("modules").and_then(|m| m.as_object()) {
+        Some(m) => m,
+        None => return Vec::new(),
+    };
+
+    let mut out = Vec::new();
+    for (name, body) in modules {
+        let attrs = body.get("attributes").and_then(|a| a.as_object());
+        let is_blackbox = attrs
+            .and_then(|a| a.get("blackbox"))
+            .map(|v| {
+                // yosys serialises bool attributes as bitstrings; any
+                // string ending in '1' counts as set.
+                v.as_str().is_some_and(|s| s.ends_with('1'))
+            })
+            .unwrap_or(false);
+        if !is_blackbox {
+            continue;
+        }
+
+        // Pull ports in declaration order. yosys preserves order in
+        // serde_json::Map under the `preserve_order` feature; without
+        // that feature the iteration is undefined. We sort the port
+        // names alphabetically as a deterministic fallback — the
+        // adapter's tests in §B.7.3 / §B.8 do not depend on port
+        // declaration order.
+        let mut ports: Vec<PortDescriptor> = Vec::new();
+        if let Some(port_map) = body.get("ports").and_then(|p| p.as_object()) {
+            let mut names: Vec<&String> = port_map.keys().collect();
+            names.sort();
+            for port_name in names {
+                let port_body = match port_map.get(port_name) {
+                    Some(b) => b,
+                    None => continue,
+                };
+                let direction_str = port_body
+                    .get("direction")
+                    .and_then(|d| d.as_str())
+                    .unwrap_or("input");
+                let direction = match direction_str {
+                    "input" => BoundaryDirection::Input,
+                    "output" => BoundaryDirection::Output,
+                    "inout" => BoundaryDirection::Inout,
+                    _ => BoundaryDirection::Internal,
+                };
+                ports.push(PortDescriptor {
+                    name: port_name.clone(),
+                    direction,
+                    description: None,
+                });
+            }
+        }
+
+        // Source location, parsed from yosys's `src` attribute when
+        // present. yosys's format is e.g. `"foo.sv:10.1-25.6"` —
+        // we keep only the filename and the first line number.
+        let (source_file, source_line) = attrs
+            .and_then(|a| a.get("src"))
+            .and_then(|v| v.as_str())
+            .map(parse_yosys_src)
+            .unwrap_or((None, None));
+
+        // Document D task D4 + Document A task A6: collect any
+        // `mununu_*` annotations yosys preserved in the attribute
+        // map, so the auto-emitted `BlackBoxInterface` carries the
+        // vendor-supplied A/G clauses + interface URIs along with
+        // the bare port list.
+        let annotations = attrs
+            .map(|a| {
+                crate::mununu_annotations::extract_from_yosys_attributes(
+                    &serde_json::Value::Object(a.clone()),
+                )
+            })
+            .unwrap_or_default();
+
+        out.push(BlackBoxInterface {
+            name: name.clone(),
+            ports,
+            source_file,
+            source_line,
+            annotations,
+        });
+    }
+    // Deterministic order for downstream consumers.
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// Extract the top module's port directions from yosys's pre-flatten
+/// `write_json` output. Returns an empty map when the JSON cannot be
+/// parsed, the top module cannot be identified, or it has no ports.
+///
+/// Identifies the top module by:
+///   1. Explicit `top` argument when provided (matches what `hierarchy -top X`
+///      saw).
+///   2. Otherwise the single module with the `attributes.top = 1` attribute
+///      that yosys emits when running `hierarchy -auto-top`.
+///   3. Otherwise the first non-blackbox module by sorted name (deterministic
+///      fallback).
+///
+/// Used by Document B task B1 — feeding the §4 controllability rule
+/// (port direction → controllability) into the BTOR2 reader for top-
+/// module inputs.
+fn parse_top_module_port_directions(
+    hier_json: &str,
+    explicit_top: Option<&str>,
+) -> std::collections::HashMap<String, crate::controllability::BoundaryDirection> {
+    use crate::controllability::BoundaryDirection;
+    use std::collections::HashMap;
+
+    let root: serde_json::Value = match serde_json::from_str(hier_json) {
+        Ok(v) => v,
+        Err(_) => return HashMap::new(),
+    };
+    let modules = match root.get("modules").and_then(|m| m.as_object()) {
+        Some(m) => m,
+        None => return HashMap::new(),
+    };
+
+    let top_name: String = match explicit_top {
+        Some(t) if modules.contains_key(t) => t.to_string(),
+        _ => {
+            let mut auto_top: Option<&String> = None;
+            for (name, body) in modules {
+                let is_top = body
+                    .get("attributes")
+                    .and_then(|a| a.get("top"))
+                    .map(|v| v.as_str().is_some_and(|s| s.ends_with('1')))
+                    .unwrap_or(false);
+                if is_top {
+                    auto_top = Some(name);
+                    break;
+                }
+            }
+            if let Some(name) = auto_top {
+                name.clone()
+            } else {
+                // Pick the first non-blackbox module deterministically.
+                let mut candidates: Vec<&String> = modules
+                    .iter()
+                    .filter(|(_, body)| {
+                        let is_bb = body
+                            .get("attributes")
+                            .and_then(|a| a.get("blackbox"))
+                            .map(|v| v.as_str().is_some_and(|s| s.ends_with('1')))
+                            .unwrap_or(false);
+                        !is_bb
+                    })
+                    .map(|(name, _)| name)
+                    .collect();
+                candidates.sort();
+                match candidates.first() {
+                    Some(name) => (*name).clone(),
+                    None => return HashMap::new(),
+                }
+            }
+        }
+    };
+
+    let body = match modules.get(&top_name) {
+        Some(b) => b,
+        None => return HashMap::new(),
+    };
+    let port_map = match body.get("ports").and_then(|p| p.as_object()) {
+        Some(p) => p,
+        None => return HashMap::new(),
+    };
+
+    let mut out = HashMap::new();
+    for (name, info) in port_map {
+        let direction_str = info
+            .get("direction")
+            .and_then(|d| d.as_str())
+            .unwrap_or("input");
+        let direction = match direction_str {
+            "input" => BoundaryDirection::Input,
+            "output" => BoundaryDirection::Output,
+            "inout" => BoundaryDirection::Inout,
+            _ => BoundaryDirection::Internal,
+        };
+        out.insert(name.clone(), direction);
+    }
+    out
+}
+
+/// Best-effort parse of yosys's `src` attribute into `(file, line)`.
+/// Examples that should round-trip:
+/// - `"foo.sv:10.1-25.6"` → `("foo.sv", 10)`
+/// - `"path/with:colon/foo.sv:5"` → `("path/with:colon/foo.sv", 5)` (last `:` before line)
+fn parse_yosys_src(src: &str) -> (Option<String>, Option<u32>) {
+    let Some(colon) = src.rfind(':') else {
+        return (Some(src.to_string()), None);
+    };
+    let file_part = &src[..colon];
+    let line_part = &src[colon + 1..];
+    // Strip "<line>.<col>-..." down to just the line.
+    let line_only = line_part.split(['.', '-']).next().unwrap_or(line_part);
+    let line: Option<u32> = line_only.parse().ok();
+    (Some(file_part.to_string()), line)
+}
+
+/// Find a usable yosys binary.
+fn locate_yosys() -> Result<PathBuf, AdapterError> {
+    if let Ok(path) = std::env::var("MUNUNU_YOSYS_PATH") {
+        return Ok(PathBuf::from(path));
+    }
+    let candidates = ["yosys"];
+    for c in candidates {
+        if let Ok(out) = Command::new(c).arg("-V").output()
+            && out.status.success()
+        {
+            return Ok(PathBuf::from(c));
+        }
+    }
+    Err(AdapterError {
+        kind: AdapterErrorKind::UnsupportedConstruct,
+        message: "adapter/yosys: yosys binary not found in $PATH (set MUNUNU_YOSYS_PATH or install yosys ≥ 0.40)".into(),
+        location: None,
+    })
+}
+
+/// Preprocess one or more SystemVerilog sources through `sv2v` and
+/// write the elaborated Verilog-2005 output to `out`. Public entry
+/// point for R.0a's standalone `mununu sv preprocess` CLI subcommand
+/// and for any future caller that needs sv2v output without
+/// invoking Yosys.
+///
+/// `include_dirs` forwards `-I` flags so `\`include` directives in the
+/// `.sv` sources resolve. Returns the absolute path of `sv2v` that
+/// was used (for diagnostics) on success; `AdapterError` if the
+/// binary is missing or the subprocess fails.
+///
+/// This wraps the same `locate_sv2v` + `run_sv2v` helpers the Yosys
+/// `--preprocessor sv2v` path uses, exposed here as a single public
+/// function. Soundness invariant: identical sv2v invocation on both
+/// paths means any future change to one path lands on the other for
+/// free.
+pub fn preprocess_sv(
+    sources: &[PathBuf],
+    include_dirs: &[PathBuf],
+    out: &Path,
+) -> Result<PathBuf, AdapterError> {
+    let sv2v = locate_sv2v()?;
+    run_sv2v(&sv2v, sources, include_dirs, out)?;
+    Ok(sv2v)
+}
+
+/// Find a usable sv2v binary. Mirrors `locate_yosys` — check
+/// `MUNUNU_SV2V_PATH` first, then fall back to the bare `sv2v` on
+/// `$PATH`. zachjs/sv2v's `--version` flag is a stable smoke test.
+fn locate_sv2v() -> Result<PathBuf, AdapterError> {
+    if let Ok(path) = std::env::var("MUNUNU_SV2V_PATH") {
+        return Ok(PathBuf::from(path));
+    }
+    if let Ok(out) = Command::new("sv2v").arg("--version").output()
+        && out.status.success()
+    {
+        return Ok(PathBuf::from("sv2v"));
+    }
+    Err(AdapterError {
+        kind: AdapterErrorKind::UnsupportedConstruct,
+        message: "adapter/yosys: sv2v binary not found in $PATH (set MUNUNU_SV2V_PATH or install zachjs/sv2v ≥ 0.0.10). Required by --preprocessor sv2v / MUNUNU_USE_SV2V=1."
+            .into(),
+        location: None,
+    })
+}
+
+/// Run sv2v over `sources`, capture stdout into `out`. sv2v's documented
+/// multi-file mode resolves cross-file packages/interfaces in one pass
+/// and emits a single combined Verilog-2005 stream on stdout.
+///
+/// `include_dirs` forwards `-I` flags so `\`include` directives in the
+/// `.sv` sources (e.g. `\`include "caliptra_sva.svh"`) resolve. Without
+/// these, sv2v errors on missing headers because mununu stages a per-call
+/// tempdir away from the original source directory.
+fn run_sv2v(
+    sv2v: &Path,
+    sources: &[PathBuf],
+    include_dirs: &[PathBuf],
+    out: &Path,
+) -> Result<(), AdapterError> {
+    let mut cmd = Command::new(sv2v);
+    for dir in include_dirs {
+        cmd.arg(format!("-I{}", dir.display()));
+    }
+    cmd.args(sources);
+    let result = cmd.output().map_err(|e| AdapterError {
+        kind: AdapterErrorKind::ParseError,
+        message: format!("adapter/yosys: failed to spawn sv2v: {e}"),
+        location: None,
+    })?;
+    if !result.status.success() {
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        return Err(AdapterError {
+            kind: AdapterErrorKind::ParseError,
+            message: format!(
+                "adapter/yosys: sv2v (preprocessor) exited with status {} \nstdout:\n{stdout}\nstderr:\n{stderr}",
+                result.status
+            ),
+            location: None,
+        });
+    }
+    std::fs::write(out, &result.stdout).map_err(io_err)
+}
+
+/// Best-effort check that the located yosys binary was not built with the
+/// commercial Verific frontend. Verific-built yosys binaries print
+/// "verific" in their `-V` banner.
+fn verify_no_verific(yosys: &Path) -> Result<(), AdapterError> {
+    let out = Command::new(yosys)
+        .arg("-V")
+        .output()
+        .map_err(|e| AdapterError {
+            kind: AdapterErrorKind::ParseError,
+            message: format!("adapter/yosys: failed to read yosys version: {e}"),
+            location: None,
+        })?;
+    let banner = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if banner.to_lowercase().contains("verific") {
+        return Err(AdapterError {
+            kind: AdapterErrorKind::UnsupportedConstruct,
+            message: format!(
+                "adapter/yosys: refusing to use a yosys binary built with Verific (commercial / license-incompatible). Banner:\n{banner}"
+            ),
+            location: None,
+        });
+    }
+    Ok(())
+}
+
+// `build_script` (defined further below) elaborates `sources` into a
+// BTOR2 file. The pipeline is intentionally **non-pruning** —
+// verification benefits
+// from observing every register, even those without an external output.
+// `prep` and `opt -fast` are explicitly avoided because they strip cells
+// not feeding outputs / asserts and would silently produce an empty BTOR2
+// for SV without assertions.
+//
+// Components of `build_script` (defined further below), in order:
+//
+//  1. `read_verilog -formal -sv` — parse, enabling SVA / formal constructs.
+//  2. `hierarchy -top X` — select the design's root.
+//  3. `proc` — lower always-blocks to RTL netlist.
+//  4. `write_json <hier>` — **before flatten** — capture the elaborated
+//     hierarchy (modules, ports with directions, attributes) so the
+//     driver can detect `(* blackbox *)` modules and auto-emit
+//     `BlackBoxInterface.json` + `GapMarkerReport.json` sidecars
+//     (Document B task B2 + B3). Without this snapshot, `flatten`
+//     erases module boundaries before the driver gets a chance to see
+//     them.
+//  5. `flatten` — inline submodule instances.
+//  6. `async2sync` — convert async-reset / async-set cells to plain
+//     synchronous DFFs while **preserving the synchronous structure**
+//     (the clock is implicit in BTOR2's `state` semantics, not exposed
+//     as edge-detect combinational logic). This lets `chformal -lower`
+//     translate the assertions cleanly without introducing the `value +
+//     shadow + previous-clk` triple-state-cell encoding that
+//     `clk2fflogic` would. The previous (`clk2fflogic`-based) script
+//     produced ~3 state cells per user FF group; this script produces
+//     1, matching mununu's "each CLTS transition = one clock edge"
+//     semantics natively.
+//  7. `chformal -lower` — translate SVA `assert` / `assume` / `cover` into
+//     BTOR2 `bad` / `constraint` / fair / `justice` signals. No-op if no
+//     SVA is present in the design.
+//  8. `dffunmap` — unmap SDFF (synchronous-reset) cells to plain DFF +
+//     explicit reset logic (write_btor only accepts plain DFF).
+//  9. `setundef -zero` — replace any remaining X / undef bits with 0
+//     (deterministic; bit-blaster does not model X-prop).
+// 10. `write_btor` — emit the BTOR2.
+
+/// R-Y2 (§Phase 8 §8.1) — Per-signal init-policy override list.
+///
+/// Each pair is `(signal_name, InitPolicy)`. The Yosys script-builder
+/// emits `setattr -mod -set <attr> <val> w:<signal>` for each entry
+/// between `read_verilog` and `proc`, giving surgical control over
+/// individual signals (e.g. anyconst on `boot_fsm_ns` while other
+/// undefs stay zero on the Caliptra fixture).
+pub type InitPolicyOverrides = Vec<(
+    String,
+    crate::adapter::systemverilog::annotation::InitPolicy,
+)>;
+
+/// R-Y2 — Emit one Yosys `setattr` command per init-policy override.
+/// Returns an empty string when overrides is empty (no-op insertion
+/// preserves the legacy script shape).
+fn emit_init_policy_setattrs(overrides: &InitPolicyOverrides) -> String {
+    let mut commands: Vec<String> = Vec::new();
+    for (name, policy) in overrides {
+        if let Some((attr, val)) = policy.yosys_attribute() {
+            commands.push(format!("setattr -set {attr} {val} w:{name}"));
+        }
+    }
+    if commands.is_empty() {
+        String::new()
+    } else {
+        // Trailing semicolon so the caller can concatenate without
+        // worrying about whether overrides are present.
+        format!("{}; ", commands.join("; "))
+    }
+}
+
+fn build_script(
+    sources: &[PathBuf],
+    top: Option<&str>,
+    btor_out: &Path,
+    hier_json_out: &Path,
+    setundef_anyseq: bool,
+    setundef_anyconst: bool,
+    init_policy_overrides: &InitPolicyOverrides,
+) -> String {
+    let read_cmds: Vec<String> = sources
+        .iter()
+        .map(|p| format!("read_verilog -formal -sv {}", p.display()))
+        .collect();
+    let hier = match top {
+        Some(t) => format!("hierarchy -top {t}"),
+        None => "hierarchy -auto-top".to_string(),
+    };
+    // `cutpoint -blackbox` between the hierarchy snapshot and `flatten`
+    // replaces every output of every `(* blackbox *)` cell with an
+    // `$anyseq` (free variable) cell. This is what makes the rest of
+    // the pipeline succeed even when the blackbox body is empty — the
+    // blackbox's outputs become uncontrollable free signals, exactly
+    // the chaotic-stub semantics Document A §2 prescribes.
+    // SOUNDNESS — `setundef` three-way trade-off (R-Y1, §Phase 8 §8.1):
+    //
+    // `setundef` decides how Yosys treats nets that have no assigned
+    // value on some path (an `always_comb` case statement with no
+    // `default:` arm; an `unique casez` with unmatched encodings).
+    //
+    // - `-zero` (default) pins them to 0. Deterministic; state space
+    //   stays small; **silently de-bugs CWE-1245-class defects**
+    //   because the unmatched-case path becomes a deterministic
+    //   transition to 0 instead of an admissible-any-value sink.
+    //
+    // - `-anyconst` introduces one nondeterministic *constant input*
+    //   per undef bit (NOT per-cycle state cells). Solver picks any
+    //   concrete value at init; value is then fixed for the run.
+    //   Preserves CWE-1245-class bug-bearing semantics at zero
+    //   extra state-cell cost — for a 3-bit FSM register this is 3
+    //   constant inputs ≡ 8 init choices, vs `-anyseq`'s 2^56
+    //   inflation on the Caliptra fixture. This is **the
+    //   intermediate the Caliptra CWE-1245 fixture has been
+    //   waiting for.** Opt in via `YosysOptions::setundef_anyconst`.
+    //
+    // - `-anyseq` makes them free symbolic choices each cycle.
+    //   Preserves the bug-bearing semantics, but introduces fresh
+    //   `$anyseq` state cells at each undefined point — the
+    //   state-bit count explodes (≈ 56 bits on the Caliptra fixture
+    //   vs ≈ 19 bits under `-zero`). For designs near the
+    //   `MAX_STATE_BITS` cap, `-anyseq` pushes the design *over*
+    //   the cap and the bit-blaster refuses it. Opt in via
+    //   `YosysOptions::setundef_anyseq`.
+    //
+    // Precedence when multiple flags are set: `-anyseq` wins over
+    // `-anyconst` (strictly more permissive); `-anyconst` wins over
+    // the default `-zero`. mununu defaults to `-zero` (small state
+    // space; CWE-1245 hidden unless re-instated). The Phase A.4
+    // step 4.6 + §Phase 8 §8.2 documented this trade-off explicitly.
+    // Per-signal granularity (anyconst only on selected registers)
+    // is R-Y2 (§Phase 8 §8.1), shipping post-R-Y1.
+    let setundef_pass = select_setundef_pass(setundef_anyseq, setundef_anyconst);
+    let per_signal = emit_init_policy_setattrs(init_policy_overrides);
+    format!(
+        "{}; {hier}; {per_signal}proc; write_json {}; cutpoint -blackbox; flatten; async2sync; chformal -lower; dffunmap; {setundef_pass}; write_btor {}",
+        read_cmds.join("; "),
+        hier_json_out.display(),
+        btor_out.display()
+    )
+}
+
+fn write_file(path: &Path, content: &str) -> Result<(), AdapterError> {
+    std::fs::write(path, content).map_err(io_err)
+}
+
+fn io_err(e: std::io::Error) -> AdapterError {
+    AdapterError {
+        kind: AdapterErrorKind::ParseError,
+        message: format!("adapter/yosys: io error: {e}"),
+        location: None,
+    }
+}
+
+/// Extension method for callers who already have an AdapterOptions and just
+/// want the multi-source variant.
+pub fn translate_sv_multi(
+    primary: &str,
+    additional: &HashMap<String, String>,
+    options: &AdapterOptions,
+    top: Option<&str>,
+) -> Result<AdapterOutput, AdapterError> {
+    let yopts = YosysOptions {
+        top: top.map(str::to_string),
+        additional_sources: additional
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        ..Default::default()
+    };
+    translate_sv(primary, options, &yopts)
+}
+
+// =====================================================================
+// TempDir helper (avoid pulling in another dep just for this)
+// =====================================================================
+
+struct TempDir {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Result<Self, AdapterError> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        // Per-call uniqueness: pid + monotonic process counter + nanos
+        // + thread id. Two parallel tests in the same process must not
+        // collide on the same tempdir path.
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let pid = std::process::id();
+        let tid = format!("{:?}", std::thread::current().id());
+        let tid_digits: String = tid.chars().filter(|c| c.is_ascii_digit()).collect();
+        let mut base = std::env::temp_dir();
+        base.push(format!("{prefix}-{pid}-{tid_digits}-{seq}-{nanos}"));
+        std::fs::create_dir_all(&base).map_err(io_err)?;
+        let keep = std::env::var("MUNUNU_KEEP_YOSYS_TMP")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        Ok(TempDir { path: base, keep })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::controllability::BoundaryDirection;
+
+    fn yosys_available() -> bool {
+        Command::new("yosys")
+            .arg("-V")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    // ----- R-Y1 (§Phase 8): setundef 3-way precedence ----------------
+
+    #[test]
+    fn select_setundef_pass_defaults_to_zero() {
+        assert_eq!(select_setundef_pass(false, false), "setundef -zero");
+    }
+
+    #[test]
+    fn select_setundef_pass_anyconst_wins_over_zero() {
+        assert_eq!(select_setundef_pass(false, true), "setundef -anyconst");
+    }
+
+    #[test]
+    fn select_setundef_pass_anyseq_wins_over_anyconst() {
+        // Precedence: anyseq is strictly more permissive than anyconst.
+        // When both flags are set, anyseq must win so the caller gets
+        // the most-bug-bearing semantics (zero false-negatives at the
+        // cost of state-space).
+        assert_eq!(select_setundef_pass(true, true), "setundef -anyseq");
+    }
+
+    #[test]
+    fn select_setundef_pass_anyseq_wins_when_alone() {
+        assert_eq!(select_setundef_pass(true, false), "setundef -anyseq");
+    }
+
+    #[test]
+    fn yosys_options_default_has_setundef_anyconst_false() {
+        // R-Y1 strict additivity: the new field must default to false
+        // so existing fixtures' verdicts are unchanged.
+        let opts = YosysOptions::default();
+        assert!(!opts.setundef_anyconst);
+        assert!(!opts.setundef_anyseq);
+    }
+
+    #[test]
+    fn build_per_module_script_emits_anyconst_when_flagged() {
+        use std::path::PathBuf;
+        let sources = vec![PathBuf::from("/tmp/foo.sv")];
+        let btor = PathBuf::from("/tmp/out.btor");
+        let no_overrides: InitPolicyOverrides = Vec::new();
+
+        let zero_script =
+            build_per_module_script(&sources, "top", &btor, false, false, &no_overrides);
+        assert!(zero_script.contains("setundef -zero"));
+        assert!(!zero_script.contains("setundef -anyconst"));
+        assert!(!zero_script.contains("setundef -anyseq"));
+
+        let anyconst_script =
+            build_per_module_script(&sources, "top", &btor, false, true, &no_overrides);
+        assert!(anyconst_script.contains("setundef -anyconst"));
+        assert!(!anyconst_script.contains("setundef -zero"));
+
+        let anyseq_script =
+            build_per_module_script(&sources, "top", &btor, true, false, &no_overrides);
+        assert!(anyseq_script.contains("setundef -anyseq"));
+        assert!(!anyseq_script.contains("setundef -anyconst"));
+
+        // Precedence: both flags set → anyseq wins
+        let both_script =
+            build_per_module_script(&sources, "top", &btor, true, true, &no_overrides);
+        assert!(both_script.contains("setundef -anyseq"));
+        assert!(!both_script.contains("setundef -anyconst"));
+    }
+
+    // ---- R-Y2 (§Phase 8 §8.1): per-signal init policy ----
+
+    #[test]
+    fn emit_init_policy_setattrs_empty_returns_empty_string() {
+        let empty: InitPolicyOverrides = Vec::new();
+        assert!(emit_init_policy_setattrs(&empty).is_empty());
+    }
+
+    #[test]
+    fn emit_init_policy_setattrs_skips_inherit() {
+        use crate::adapter::systemverilog::annotation::InitPolicy;
+        let overrides: InitPolicyOverrides = vec![("ignored".to_string(), InitPolicy::Inherit)];
+        // Inherit yields no attribute → emitted string is empty.
+        assert!(emit_init_policy_setattrs(&overrides).is_empty());
+    }
+
+    #[test]
+    fn emit_init_policy_setattrs_anyconst_per_signal() {
+        use crate::adapter::systemverilog::annotation::InitPolicy;
+        let overrides: InitPolicyOverrides = vec![
+            ("boot_fsm_ns".to_string(), InitPolicy::Anyconst),
+            ("other_reg".to_string(), InitPolicy::Zero),
+        ];
+        let cmds = emit_init_policy_setattrs(&overrides);
+        assert!(cmds.contains("setattr -set anyconst 1 w:boot_fsm_ns"));
+        assert!(cmds.contains("setattr -set init 0 w:other_reg"));
+        // Trailing semicolon-space so caller can concatenate.
+        assert!(cmds.ends_with("; "));
+    }
+
+    #[test]
+    fn build_per_module_script_includes_per_signal_setattrs() {
+        use crate::adapter::systemverilog::annotation::InitPolicy;
+        use std::path::PathBuf;
+        let sources = vec![PathBuf::from("/tmp/foo.sv")];
+        let btor = PathBuf::from("/tmp/out.btor");
+        let overrides: InitPolicyOverrides =
+            vec![("boot_fsm_ns".to_string(), InitPolicy::Anyconst)];
+        // Global policy stays default (-zero); per-signal anyconst
+        // applies only to boot_fsm_ns.
+        let script = build_per_module_script(&sources, "top", &btor, false, false, &overrides);
+        assert!(
+            script.contains("setattr -set anyconst 1 w:boot_fsm_ns"),
+            "per-signal setattr missing from script: {script}"
+        );
+        assert!(
+            script.contains("setundef -zero"),
+            "global -zero policy should still apply: {script}"
+        );
+        // Per-signal setattr comes between hierarchy and proc.
+        let hier_pos = script.find("hierarchy").expect("hierarchy command present");
+        let setattr_pos = script
+            .find("setattr -set anyconst")
+            .expect("setattr present");
+        let proc_pos = script.find("; proc;").expect("proc command present");
+        assert!(
+            hier_pos < setattr_pos && setattr_pos < proc_pos,
+            "setattr must appear between hierarchy and proc; ordering = hier@{hier_pos} setattr@{setattr_pos} proc@{proc_pos}"
+        );
+    }
+
+    // ----- Hierarchy JSON parser tests (yosys-free) ------------------
+
+    #[test]
+    fn parse_blackbox_modules_extracts_marked_modules() {
+        let hier = r#"{
+            "modules": {
+                "top": {
+                    "attributes": { "top": "00000000000000000000000000000001" },
+                    "ports": {
+                        "clk": { "direction": "input", "bits": [2] },
+                        "data": { "direction": "output", "bits": [3] }
+                    }
+                },
+                "ddr_phy": {
+                    "attributes": {
+                        "blackbox": "00000000000000000000000000000001",
+                        "src": "rtl/vendor/ddr_phy.sv:12.1-30.6"
+                    },
+                    "ports": {
+                        "clk": { "direction": "input", "bits": [4] },
+                        "data_out": { "direction": "output", "bits": [5, 6, 7] }
+                    }
+                }
+            }
+        }"#;
+        let bb = parse_blackbox_modules(hier);
+        assert_eq!(bb.len(), 1);
+        let m = &bb[0];
+        assert_eq!(m.name, "ddr_phy");
+        assert_eq!(m.source_file.as_deref(), Some("rtl/vendor/ddr_phy.sv"));
+        assert_eq!(m.source_line, Some(12));
+        // Ports sorted alphabetically (clk then data_out)
+        assert_eq!(m.ports.len(), 2);
+        let clk = m.ports.iter().find(|p| p.name == "clk").unwrap();
+        assert_eq!(clk.direction, BoundaryDirection::Input);
+        let data_out = m.ports.iter().find(|p| p.name == "data_out").unwrap();
+        assert_eq!(data_out.direction, BoundaryDirection::Output);
+    }
+
+    #[test]
+    fn parse_blackbox_modules_ignores_non_blackbox() {
+        let hier = r#"{
+            "modules": {
+                "top": {
+                    "attributes": {},
+                    "ports": { "clk": { "direction": "input", "bits": [2] } }
+                }
+            }
+        }"#;
+        assert!(parse_blackbox_modules(hier).is_empty());
+    }
+
+    #[test]
+    fn parse_blackbox_modules_handles_inout() {
+        let hier = r#"{
+            "modules": {
+                "bidir": {
+                    "attributes": { "blackbox": "00000000000000000000000000000001" },
+                    "ports": { "data": { "direction": "inout", "bits": [3] } }
+                }
+            }
+        }"#;
+        let bb = parse_blackbox_modules(hier);
+        assert_eq!(bb.len(), 1);
+        assert_eq!(bb[0].ports[0].direction, BoundaryDirection::Inout);
+    }
+
+    #[test]
+    fn parse_blackbox_modules_returns_empty_on_bad_json() {
+        assert!(parse_blackbox_modules("not json").is_empty());
+        assert!(parse_blackbox_modules("{}").is_empty());
+        assert!(parse_blackbox_modules(r#"{"modules":"not-an-object"}"#).is_empty());
+    }
+
+    #[test]
+    fn parse_top_module_port_directions_uses_explicit_top() {
+        let hier = r#"{
+            "modules": {
+                "top": {
+                    "attributes": { "top": "00000000000000000000000000000001" },
+                    "ports": {
+                        "clk":  { "direction": "input",  "bits": [2] },
+                        "data": { "direction": "output", "bits": [3] }
+                    }
+                },
+                "vendor_ip": {
+                    "attributes": { "blackbox": "00000000000000000000000000000001" },
+                    "ports": {
+                        "stuff": { "direction": "input", "bits": [4] }
+                    }
+                }
+            }
+        }"#;
+        let dirs = parse_top_module_port_directions(hier, Some("top"));
+        assert_eq!(dirs.len(), 2);
+        assert_eq!(dirs.get("clk"), Some(&BoundaryDirection::Input));
+        assert_eq!(dirs.get("data"), Some(&BoundaryDirection::Output));
+        assert!(
+            !dirs.contains_key("stuff"),
+            "should not include blackbox ports"
+        );
+    }
+
+    #[test]
+    fn parse_top_module_port_directions_falls_back_to_top_attr() {
+        let hier = r#"{
+            "modules": {
+                "tower": {
+                    "attributes": { "top": "1" },
+                    "ports": { "go": { "direction": "input", "bits": [2] } }
+                },
+                "leaf": {
+                    "attributes": {},
+                    "ports": { "x": { "direction": "input", "bits": [3] } }
+                }
+            }
+        }"#;
+        let dirs = parse_top_module_port_directions(hier, None);
+        // Picked `tower` because of attributes.top = 1
+        assert_eq!(dirs.len(), 1);
+        assert!(dirs.contains_key("go"));
+    }
+
+    #[test]
+    fn parse_top_module_port_directions_returns_empty_for_bad_json() {
+        assert!(parse_top_module_port_directions("not json", None).is_empty());
+        assert!(parse_top_module_port_directions("{}", None).is_empty());
+    }
+
+    #[test]
+    fn parse_yosys_src_handles_typical_format() {
+        assert_eq!(
+            parse_yosys_src("foo.sv:10.1-25.6"),
+            (Some("foo.sv".to_string()), Some(10))
+        );
+        assert_eq!(
+            parse_yosys_src("rtl/vendor/ddr.sv:42"),
+            (Some("rtl/vendor/ddr.sv".to_string()), Some(42))
+        );
+        // Files without a line number — should still return the path.
+        assert_eq!(
+            parse_yosys_src("standalone.sv"),
+            (Some("standalone.sv".to_string()), None)
+        );
+    }
+
+    #[test]
+    fn parse_blackbox_modules_deterministic_order() {
+        // Two black-box modules — output should be sorted by name.
+        let hier = r#"{
+            "modules": {
+                "zzz_module": {
+                    "attributes": { "blackbox": "1" },
+                    "ports": {}
+                },
+                "aaa_module": {
+                    "attributes": { "blackbox": "1" },
+                    "ports": {}
+                }
+            }
+        }"#;
+        let bb = parse_blackbox_modules(hier);
+        assert_eq!(bb.len(), 2);
+        assert_eq!(bb[0].name, "aaa_module");
+        assert_eq!(bb[1].name, "zzz_module");
+    }
+
+    // ----- Yosys subprocess integration tests (require yosys binary) -
+
+    #[test]
+    fn locate_yosys_finds_binary_or_errors() {
+        let res = locate_yosys();
+        if yosys_available() {
+            assert!(res.is_ok());
+        } else {
+            assert!(res.is_err());
+        }
+    }
+
+    #[test]
+    fn detect_returns_false_for_sv() {
+        // YosysAdapter::detect intentionally returns false; routing happens
+        // explicitly via the CLI/API frontend selector.
+        assert!(!YosysAdapter::detect("module foo; endmodule"));
+    }
+
+    #[test]
+    fn elaborates_minimal_counter_to_btor2() {
+        if !yosys_available() {
+            eprintln!("skipping: yosys not on PATH");
+            return;
+        }
+        // 2-bit free-running counter — exercises always_ff, parameters, and
+        // arithmetic (which the hand-rolled SV adapter would not handle).
+        let sv = r#"
+module counter (input wire clk, input wire rst);
+  reg [1:0] cnt;
+  always @(posedge clk) begin
+    if (rst) cnt <= 2'b00;
+    else     cnt <= cnt + 1;
+  end
+endmodule
+"#;
+        let opts = AdapterOptions::default();
+        let yopts = YosysOptions {
+            top: Some("counter".into()),
+            ..Default::default()
+        };
+        let out = translate_sv(sv, &opts, &yopts).expect("yosys translate");
+        // 2-bit counter → 4 states; the bit-blaster also folds in the rst
+        // input as a label dimension, but the state count itself is 4.
+        assert!(
+            out.source_info.state_count >= 4,
+            "got {}",
+            out.source_info.state_count
+        );
+    }
+
+    /// End-to-end Phase 1 demo: round-trips `examples/btor2/safety_demo.sv`
+    /// through Yosys and verifies the SVA assertion lands as a `safety_bad_*`
+    /// μ-calculus property in the resulting CTXDSL.
+    ///
+    /// This is the canonical Phase 1 acceptance test — if it fails, either
+    /// the Yosys script or the BTOR2 reader regressed. The example file is
+    /// intentionally checked in so the test exercises a real on-disk
+    /// artifact, not an inline string.
+    #[test]
+    fn phase1_demo_safety_assertion_surfaces_as_property() {
+        if !yosys_available() {
+            eprintln!("skipping: yosys not on PATH");
+            return;
+        }
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/btor2/safety_demo.sv");
+        let sv = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(_) => {
+                eprintln!("skipping: example file not found at {}", path.display());
+                return;
+            }
+        };
+        let opts = AdapterOptions::default();
+        let yopts = YosysOptions {
+            top: Some("safety_demo".into()),
+            ..Default::default()
+        };
+        let out = translate_sv(&sv, &opts, &yopts).expect("yosys translate");
+        assert!(
+            out.source_info.property_count >= 1,
+            "expected at least one safety property"
+        );
+        assert!(
+            out.ctxdsl.contains("safety_bad_"),
+            "expected a `safety_bad_*` formula in the emitted CTXDSL"
+        );
+    }
+
+    #[test]
+    fn yosys_emits_blackbox_sidecars_for_marked_submodules() {
+        if !yosys_available() {
+            eprintln!("skip: yosys not installed");
+            return;
+        }
+        // A trivial design: top instantiates a (* blackbox *) submodule.
+        // The driver should auto-emit BlackBoxInterface + GapMarkerReport
+        // sidecars for `vendor_ip` and attach them to AdapterOutput.
+        let sv = r#"
+            (* blackbox *)
+            module vendor_ip(
+                input clk,
+                input start,
+                output ready,
+                output [7:0] data_out
+            );
+            endmodule
+
+            module top(input clk, input start, output ready);
+                wire [7:0] _data_out;
+                vendor_ip ip(.clk(clk), .start(start), .ready(ready),
+                             .data_out(_data_out));
+            endmodule
+        "#;
+        let opts = AdapterOptions::default();
+        let yopts = YosysOptions {
+            top: Some("top".into()),
+            ..Default::default()
+        };
+        let out = translate_sv(sv, &opts, &yopts).expect("yosys translate");
+
+        let iface_sidecars: Vec<_> = out
+            .sidecars
+            .iter()
+            .filter(|s| s.origin == crate::adapter::SidecarOrigin::BlackBoxInterface)
+            .collect();
+        assert_eq!(
+            iface_sidecars.len(),
+            1,
+            "expected exactly one BlackBoxInterface sidecar, got {} (sidecars: {:?})",
+            iface_sidecars.len(),
+            out.sidecars.iter().map(|s| &s.filename).collect::<Vec<_>>()
+        );
+        assert_eq!(iface_sidecars[0].filename, "vendor_ip.interface.json");
+        assert!(iface_sidecars[0].content.contains("vendor_ip"));
+        assert!(
+            iface_sidecars[0]
+                .content
+                .contains("\"direction\": \"Output\"")
+        );
+        assert!(
+            iface_sidecars[0]
+                .content
+                .contains("\"direction\": \"Input\"")
+        );
+
+        let gap_sidecars: Vec<_> = out
+            .sidecars
+            .iter()
+            .filter(|s| s.origin == crate::adapter::SidecarOrigin::BlackBoxGapReport)
+            .collect();
+        assert_eq!(gap_sidecars.len(), 1);
+        assert_eq!(gap_sidecars[0].filename, "vendor_ip.gap_report.json");
+        assert!(gap_sidecars[0].content.contains("output_sequencing"));
+    }
+
+    // ----- sv2v preprocessor integration -----------------------------
+
+    /// Probe whether `sv2v` is on PATH. Mirrors `yosys_available()`.
+    fn sv2v_available() -> bool {
+        Command::new("sv2v")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn sv2v_preprocesses_module_header_import_then_yosys_succeeds() {
+        if !yosys_available() || !sv2v_available() {
+            eprintln!("skipping: yosys or sv2v not on PATH");
+            return;
+        }
+        // SV2009/2012 module-header `import pkg::*;` — Yosys 0.59's built-in
+        // parser does NOT accept this. sv2v rewrites it to Verilog-2005
+        // that Yosys handles. This is the construct that blocked the
+        // Caliptra-RTL #150 retry in proof-by-fire Finding 1.
+        let sv = r#"
+package my_pkg;
+    typedef enum logic [1:0] {
+        S_IDLE = 2'b00,
+        S_RUN  = 2'b01,
+        S_DONE = 2'b10
+    } state_e;
+endpackage
+
+module dut
+    import my_pkg::*;
+    (input wire clk, input wire start, output state_e ps);
+    state_e ns;
+    always @(posedge clk) ps <= ns;
+    always_comb begin
+        ns = ps;
+        case (ps)
+            S_IDLE: if (start) ns = S_RUN;
+            S_RUN:  ns = S_DONE;
+            S_DONE: ns = S_IDLE;
+            default: ns = S_IDLE;
+        endcase
+    end
+endmodule
+"#;
+        let opts = AdapterOptions::default();
+        let yopts = YosysOptions {
+            top: Some("dut".into()),
+            use_sv2v: true,
+            ..Default::default()
+        };
+        let out = translate_sv(sv, &opts, &yopts).expect("sv2v + yosys translate");
+        assert!(
+            out.source_info.state_count >= 3,
+            "expected ≥3 reachable states for the 3-state FSM, got {}",
+            out.source_info.state_count
+        );
+    }
+
+    #[test]
+    fn sv2v_multi_file_cross_package_imports() {
+        if !yosys_available() || !sv2v_available() {
+            eprintln!("skipping: yosys or sv2v not on PATH");
+            return;
+        }
+        // Cross-file: the module in primary.sv imports a package
+        // declared in additional.sv. sv2v's documented multi-file mode
+        // resolves the import in one pass before Yosys sees the
+        // combined output.
+        let primary = r#"
+module top
+    import shared_pkg::*;
+    (input wire clk, output logic flag);
+    state_e ps;
+    always @(posedge clk) ps <= S_ON;
+    assign flag = (ps == S_ON);
+endmodule
+"#;
+        let additional = r#"
+package shared_pkg;
+    typedef enum logic { S_OFF = 1'b0, S_ON = 1'b1 } state_e;
+endpackage
+"#;
+        let opts = AdapterOptions::default();
+        let yopts = YosysOptions {
+            top: Some("top".into()),
+            additional_sources: vec![("shared_pkg.sv".into(), additional.into())],
+            use_sv2v: true,
+            ..Default::default()
+        };
+        let out = translate_sv(primary, &opts, &yopts).expect("sv2v multi-file translate");
+        // Reachability: at least 1 state. The actual count depends on
+        // Yosys's flatten + chformal; we assert non-empty.
+        assert!(
+            out.source_info.state_count >= 1,
+            "got state_count = {}",
+            out.source_info.state_count
+        );
+    }
+
+    #[test]
+    fn sv2v_missing_tool_errors_cleanly() {
+        // Point MUNUNU_SV2V_PATH at a definitely-missing file to make
+        // locate_sv2v's first branch (env-var lookup) take a path that
+        // exists in code but yields a binary that won't run. The driver
+        // surfaces the failure during the sv2v subprocess spawn.
+        if !yosys_available() {
+            eprintln!("skipping: yosys not on PATH");
+            return;
+        }
+        // Save/restore the env var so we don't pollute other tests.
+        let prev = std::env::var("MUNUNU_SV2V_PATH").ok();
+        // SAFETY: tests in this binary run on one thread by default for
+        // YosysOptions-mutating cases; if parallelism is enabled this
+        // test should be ignored. Per cargo test default we're fine.
+        unsafe {
+            std::env::set_var("MUNUNU_SV2V_PATH", "/definitely/not/a/real/sv2v/binary");
+        }
+        let sv = "module empty; endmodule\n";
+        let opts = AdapterOptions::default();
+        let yopts = YosysOptions {
+            top: Some("empty".into()),
+            use_sv2v: true,
+            ..Default::default()
+        };
+        let res = translate_sv(sv, &opts, &yopts);
+        // Restore env first so panic in assert below doesn't leak it.
+        unsafe {
+            match prev {
+                Some(p) => std::env::set_var("MUNUNU_SV2V_PATH", p),
+                None => std::env::remove_var("MUNUNU_SV2V_PATH"),
+            }
+        }
+        let err = res.expect_err("expected sv2v spawn failure when binary path is bogus");
+        assert!(
+            err.message.contains("sv2v"),
+            "error should name sv2v; got: {}",
+            err.message
+        );
+    }
+}
